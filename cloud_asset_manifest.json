@@ -1,0 +1,32 @@
+{
+  "version": "cloud-assets-v1",
+  "indexed_images": 1757,
+  "blip_features": 1737,
+  "collection": {
+    "filename": "vectorforge-collection.tar.gz",
+    "size_bytes": 290426120,
+    "sha256": "4b76067a732d1ef8dc8eb6d68c57283bc19c6660d560716e2849c28baef86cdd"
+  },
+  "blip_parts": [
+    {
+      "filename": "blip-cache.tar.part-00",
+      "size_bytes": 943718400,
+      "sha256": "a7ead48b64bf168d862a504d43b2c6751fff5a03d8f140b280a2c446c6ab7cbb"
+    },
+    {
+      "filename": "blip-cache.tar.part-01",
+      "size_bytes": 943718400,
+      "sha256": "fb216f19101755e03f47b8d1af6ea67bd1fa2b32a671e02e89f35960ee763784"
+    },
+    {
+      "filename": "blip-cache.tar.part-02",
+      "size_bytes": 943718400,
+      "sha256": "b1add03b46ffe5fc18ce7613215b5abbd908505d913fce991db7cef04519418b"
+    },
+    {
+      "filename": "blip-cache.tar.part-03",
+      "size_bytes": 253224960,
+      "sha256": "4d52e1246b413084e64f3ebe20cfbe10788f9759898f911ba63ca1317a27d536"
+    }
+  ]
+}

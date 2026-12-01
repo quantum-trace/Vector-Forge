@@ -20,6 +20,22 @@ from PIL import Image
 
 PROJECT = Path(__file__).resolve().parent
 
+CLOUD_ASSETS_ENABLED = (
+    os.environ.get("VF_CLOUD_ASSETS", "0") == "1"
+)
+
+if CLOUD_ASSETS_ENABLED:
+    from cloud_assets import initialize_cloud_resources
+
+    try:
+        with st.spinner("Preparing VectorForge resources..."):
+            initialize_cloud_resources(PROJECT)
+
+    except Exception as exc:
+        st.error(f"Cloud resource initialization failed: {exc}")
+        st.stop()
+
+
 PUBLIC_DEMO = True
 MAPPING_FILE = PROJECT / "image_ids.json"
 THEME_SETTINGS_FILE = PROJECT / "theme_settings.json"
