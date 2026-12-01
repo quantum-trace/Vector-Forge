@@ -19,6 +19,8 @@ from PIL import Image
 # --------------------------------------------------
 
 PROJECT = Path(__file__).resolve().parent
+
+PUBLIC_DEMO = True
 MAPPING_FILE = PROJECT / "image_ids.json"
 THEME_SETTINGS_FILE = PROJECT / "theme_settings.json"
 DB_DIR = PROJECT / "data" / "images"
@@ -843,12 +845,17 @@ def show_external_results(results):
 
     st.markdown("### Additional image results")
     st.caption(
+        "Download images directly to your device."
+        if PUBLIC_DEMO else
         "Add images to your local collection or download them "
         "to your device independently."
     )
 
     def import_on_download(item, image_bytes, result_key):
         """Import into VectorForge without saving to Desktop."""
+
+        if PUBLIC_DEMO:
+            return
 
         try:
             metadata = {
@@ -1075,6 +1082,7 @@ def show_external_results(results):
                         st.button(
                             label="＋ Add to Local Collection",
                             key=f"external_download_{button_id}",
+                            disabled=PUBLIC_DEMO,
                             on_click=import_on_download,
                             args=(item, image_bytes, result_key),
                             use_container_width=True,
@@ -1094,6 +1102,8 @@ def show_external_results(results):
                         st.error(f"Image download unavailable: {exc}")
 
                     st.caption(
+                        "Please follow the image licence and attribution requirements."
+                        if PUBLIC_DEMO else
                         "Licence and attribution information is retained "
                         "when added to your library."
                     )
@@ -1581,6 +1591,8 @@ def get_local_hybrid_engine():
 @st.cache_resource
 def get_collection():
     """Reuse one persistent VectorForge collection across Streamlit sessions."""
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+
     return vf.Collection(
         dim=512,
         metric="cosine",
@@ -1590,7 +1602,18 @@ def get_collection():
 
 @st.cache_data
 def load_mapping():
-    return json.loads(MAPPING_FILE.read_text())
+    DB_DIR.mkdir(parents=True, exist_ok=True)
+    (PROJECT / "images").mkdir(parents=True, exist_ok=True)
+
+    try:
+        with MAPPING_FILE.open("x", encoding="utf-8") as file:
+            json.dump({}, file)
+    except FileExistsError:
+        pass
+
+    return json.loads(
+        MAPPING_FILE.read_text(encoding="utf-8")
+    )
 
 
 def embed_text(text, model, tokenizer):
@@ -1882,7 +1905,23 @@ def show_results(results, mapping):
 # Initialize app
 # --------------------------------------------------
 
+@st.cache_resource
+def initialize_nlp_resources():
+    import nltk
+    from nltk.corpus import wordnet
+
+    try:
+        wordnet.ensure_loaded()
+    except LookupError:
+        if not nltk.download("wordnet", quiet=True):
+            raise RuntimeError("WordNet download failed")
+        wordnet.ensure_loaded()
+
+    return True
+
+
 try:
+    initialize_nlp_resources()
     mapping = load_mapping()
     model, preprocess, tokenizer = load_model()
 
@@ -1899,7 +1938,15 @@ except Exception as exc:
 
 with st.sidebar:
     st.divider()
-    st.markdown("### Your library")
+    st.markdown(
+        "### Demo library" if PUBLIC_DEMO else "### Your library"
+    )
+
+    if PUBLIC_DEMO:
+        st.caption(
+            "Public demo: library importing is disabled. "
+            "Image downloads remain available."
+        )
 
     st.metric(
         "Indexed images",

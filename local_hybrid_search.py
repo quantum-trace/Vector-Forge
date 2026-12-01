@@ -25,7 +25,7 @@ class LocalHybridSearch:
 
         self.relevance_engine = RelevanceEngine(
             threshold=DEFAULT_BLIP_THRESHOLD,
-            local_files_only=True,
+            local_files_only=False,
         )
 
     def search(
