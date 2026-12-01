@@ -36,7 +36,9 @@ if CLOUD_ASSETS_ENABLED:
         st.stop()
 
 
-PUBLIC_DEMO = True
+PUBLIC_DEMO = (
+    os.environ.get("VF_PUBLIC_DEMO", "1") == "1"
+)
 MAPPING_FILE = PROJECT / "image_ids.json"
 THEME_SETTINGS_FILE = PROJECT / "theme_settings.json"
 DB_DIR = PROJECT / "data" / "images"
