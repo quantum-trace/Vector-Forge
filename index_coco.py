@@ -7,14 +7,12 @@ import open_clip
 import torch
 from PIL import Image
 
-PROJECT = Path.home() / "vectorforge-image-search"
+PROJECT = Path(__file__).resolve().parent
 IMAGE_DIR = PROJECT / "datasets" / "coco" / "images"
 DB_DIR = PROJECT / "data" / "images"
 MAPPING_FILE = PROJECT / "image_ids.json"
 
-VECTORFORGE_ROOT = Path(
-    "/mnt/c/Users/pprii/Downloads/VectorForge/VectorForge"
-)
+VECTORFORGE_ROOT = PROJECT / "VectorForge"
 
 sys.path.insert(
     0, str(VECTORFORGE_ROOT / "bindings" / "python")

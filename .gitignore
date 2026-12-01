@@ -38,3 +38,85 @@ VectorForge/Makefile
 
 # Local CMake backup
 VectorForge/CMakeLists.txt.before_*
+
+# Additional Python environments
+.venv*/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Development backups
+backups/
+*.bak
+*.bak.*
+*.backup*
+*.before_*
+*_before_*.py
+*.pre_collection_test
+*.tmp
+*.lock
+
+# Runtime logs and development diagnostics
+*.log
+/step*.txt
+/26.3
+
+# Generated databases and model weights
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db
+*.npy
+*.npz
+*.pt
+*.pth
+*.safetensors
+*.onnx
+
+# Generated image review directories
+/calibration_output/
+/scene_count_visual_review/
+/scene_geometry_calibration_review/
+/scene_geometry_hardcase_review/
+/scene_overlap_review/
+
+# Local runtime state
+/image_ids.json
+/theme_settings.json
+
+# Additional sensitive configuration
+.streamlit/secrets.toml
+*.pem
+*.key
+credentials.json
+secrets.json
+
+# Compiled native libraries
+*.so
+*.o
+*.a
+*.dll
+*.dylib
+
+# Remaining development backups
+*.bak_*
+*_backup_*.py
+requirements.before_*.txt
+
+# Temporary visual test assets
+/blue.png
+/green.png
+/red.png
+/hard_negative_review.jpg
+/cross_source_comparison.png
+
+# Generated root-level experiment reports
+/*_test.json
+/*_benchmark.json
+/*_report.json
+/*_results.json
+/*_audit.json
+/*_review.json
+/*_threads_*.json

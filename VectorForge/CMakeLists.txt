@@ -95,3 +95,27 @@ if(VF_BUILD_TESTS)
   add_test(NAME python COMMAND python3 ${CMAKE_SOURCE_DIR}/tests/test_python.py)
   set_tests_properties(python PROPERTIES ENVIRONMENT "VECTORFORGE_LIB=$<TARGET_FILE:vectorforge_shared>")
 endif()
+
+option(VF_BUILD_WAL_TESTS "Build WAL recovery and corruption tests" OFF)
+
+if(VF_BUILD_WAL_TESTS)
+  enable_testing()
+
+  add_executable(test_wal_recovery tests/test_wal_recovery.cpp)
+  target_link_libraries(test_wal_recovery PRIVATE vectorforge)
+  add_test(NAME wal_recovery COMMAND test_wal_recovery)
+
+  add_executable(test_wal_corruption tests/test_wal_corruption.cpp)
+  target_link_libraries(test_wal_corruption PRIVATE vectorforge)
+  add_test(NAME wal_corruption COMMAND test_wal_corruption)
+  add_executable(test_checkpoint_recovery tests/test_checkpoint_recovery.cpp)
+  target_link_libraries(test_checkpoint_recovery PRIVATE vectorforge)
+  add_test(NAME checkpoint_recovery COMMAND test_checkpoint_recovery)
+endif()
+
+option(VF_BUILD_BENCHMARK_CLIP "Build the CLIP dataset benchmark" OFF)
+
+if(VF_BUILD_BENCHMARK_CLIP)
+  add_executable(vf_bench_clip bench/bench_clip.cpp)
+  target_link_libraries(vf_bench_clip PRIVATE vectorforge)
+endif()

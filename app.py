@@ -1,6 +1,7 @@
 
 from pathlib import Path
 from html import unescape
+import hashlib
 import re
 import json
 import mimetypes
@@ -54,10 +55,23 @@ os.environ["VECTORFORGE_LIB"] = str(VECTORFORGE_LIBRARY)
 
 import vectorforge as vf
 
+from external_sources.openverse import OpenverseProvider
+from external_sources.flickr import FlickrProvider
+from external_sources.wikimedia import WikimediaProvider
+from external_sources.search import search_external_images
+from external_sources.importer import import_external_image
+from external_sources import importer as image_importer
+from external_retrieval import rank_external_candidates
+
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def search_wikimedia_images(query, limit=8):
+def search_wikimedia_images(
+    query,
+    limit=8,
+    continuation=None,
+    return_page=False,
+):
     """Search Wikimedia Commons and return image metadata."""
     endpoint = "https://commons.wikimedia.org/w/api.php"
 
@@ -74,6 +88,9 @@ def search_wikimedia_images(query, limit=8):
         "origin": "*",
     }
 
+    if continuation:
+        params.update(continuation)
+
     headers = {
         "User-Agent": "VectorForgeImageSearch/1.0 (image search app)"
     }
@@ -87,6 +104,11 @@ def search_wikimedia_images(query, limit=8):
         )
         response.raise_for_status()
         payload = response.json()
+
+        if "error" in payload:
+            raise ValueError(
+                str(payload["error"].get("info", "Wikimedia API error"))
+            )
 
         results = []
         seen_titles = set()
@@ -188,9 +210,13 @@ def search_wikimedia_images(query, limit=8):
                 "thumbnail": thumbnail,
                 "image_url": image_url,
                 "source_url": info.get("descriptionurl", ""),
+                "provider_asset_id": str(item.get("pageid") or title),
                 "license": metadata_value("LicenseShortName") or "Check source page",
+                "license_url": metadata_value("LicenseUrl"),
                 "artist": metadata_value("Artist") or "Not specified",
                 "attribution": metadata_value("Attribution"),
+                "License": metadata_value("License"),
+                "UsageTerms": metadata_value("UsageTerms"),
                 "_relevance_score": relevance_score,
             })
 
@@ -240,17 +266,310 @@ def search_wikimedia_images(query, limit=8):
         for result in filtered_results:
             result.pop("_relevance_score", None)
 
+        if return_page:
+            return {
+                "results": filtered_results,
+                "continuation": payload.get("continue"),
+            }
+
         return filtered_results
 
     except (requests.RequestException, ValueError) as exc:
         return {"error": str(exc)}
 
 
+@st.cache_resource
+def get_external_image_providers():
+    """Initialize and reuse external image-search providers."""
+    return [
+        WikimediaProvider(search_wikimedia_images),
+        OpenverseProvider(),
+        FlickrProvider(),
+    ]
+
+
+def search_external_image_sources(query, limit=8):
+    """Search all configured external image providers."""
+    return search_external_images(
+        query,
+        providers=get_external_image_providers(),
+        limit=limit,
+    )
+
+
+
+def start_external_prefetch(query):
+    """Start provider network requests during local computation."""
+
+    from concurrent.futures import ThreadPoolExecutor
+    from external_sources.replenishment import prefetch_provider_page
+
+    if not query or not query.strip():
+        return {}
+
+    providers = get_external_image_providers()
+
+    executor = ThreadPoolExecutor(max_workers=3)
+
+    try:
+        futures = {
+            provider.name: executor.submit(
+                prefetch_provider_page,
+                provider,
+                query.strip(),
+                6,
+            )
+            for provider in providers
+        }
+    finally:
+        executor.shutdown(wait=False)
+
+    print("EXTERNAL PREFETCH STARTED:", query, flush=True)
+
+    return futures
+
+
+def search_external_adaptively(
+    query,
+    reference_vector,
+    model,
+    preprocess,
+    limit,
+    verify_query=None,
+    prefetched_pages=None,
+):
+    """Retrieve additional verified external results when needed."""
+
+    from external_sources.replenishment import (
+        replenish_external_results,
+    )
+    import hashlib
+
+    seen_content = set()
+
+    def rank_batch(candidates, remaining):
+
+        report = rerank_external_report(
+            {
+                "results": candidates,
+                "provider_errors": {},
+            },
+            reference_vector,
+            model,
+            preprocess,
+            limit=min(len(candidates), remaining + 2),
+            max_candidates=len(candidates),
+            query=verify_query,
+        )
+
+        unique_results = []
+
+        for item in report["results"]:
+
+            image_bytes = item.get("_validated_image_bytes")
+
+            if not isinstance(image_bytes, bytes) or not image_bytes:
+                continue
+
+            digest = hashlib.sha256(image_bytes).hexdigest()
+
+            if digest in seen_content:
+                continue
+
+            seen_content.add(digest)
+            unique_results.append(item)
+
+            if len(unique_results) >= remaining:
+                break
+
+        return unique_results
+
+    report = replenish_external_results(
+        query=query,
+        providers=get_external_image_providers(),
+        rank_batch=rank_batch,
+        target=limit,
+        page_size=6,
+        max_rounds=2,
+        max_candidates=36,
+        prefetched_pages=prefetched_pages,
+    )
+
+    score_key = (
+        "_hybrid_score"
+        if verify_query
+        else "_clip_similarity"
+    )
+
+    report["results"].sort(
+        key=lambda item: item.get(
+            score_key,
+            item.get("_clip_similarity", 0.0),
+        ),
+        reverse=True,
+    )
+
+    print(
+        "FINAL EXTERNAL REPLENISHMENT:",
+        report["replenishment"],
+        flush=True,
+    )
+
+    return report
+
+
+def rerank_external_report(
+    report,
+    reference_vector,
+    model,
+    preprocess,
+    limit,
+    max_candidates=40,
+    query=None,
+):
+    """Rank and verify external images using their visual content."""
+
+    def fetch_candidate(item):
+        return fetch_external_image(
+            item.get("image_url") or "",
+            item.get("thumbnail") or "",
+            item.get("source_url") or "",
+        )
+
+    from external_duplicate_filter import ExternalDuplicateChecker
+
+    duplicate_checker = None
+
+    try:
+        duplicate_checker = ExternalDuplicateChecker(
+            get_collection(),
+            load_mapping(),
+        )
+    except Exception as exc:
+        print(
+            "External duplicate checker unavailable:",
+            str(exc),
+            flush=True,
+        )
+
+    candidates = exclude_previously_imported_external_results(
+        report.get("results", [])
+    )
+
+    from external_sources.importer import (
+        _eligible_license,
+        _https_url,
+    )
+
+    eligible_candidates = []
+    download_rejections = []
+
+    for item in candidates:
+        eligible, reason = _eligible_license(item)
+
+        if eligible and not _https_url(item.get("image_url")):
+            eligible = False
+            reason = "A valid HTTPS image URL is required."
+
+        if eligible:
+            eligible_candidates.append(item)
+        else:
+            download_rejections.append({
+                "title": item.get("title"),
+                "provider": item.get("provider"),
+                "license": item.get("license"),
+                "reason": reason,
+            })
+
+    report["download_eligibility"] = {
+        "total_candidates": len(candidates),
+        "eligible_candidates": len(eligible_candidates),
+        "rejected_candidates": len(download_rejections),
+        "rejections": download_rejections,
+    }
+
+    print(
+        "EXTERNAL DOWNLOAD ELIGIBILITY:",
+        {
+            "total": len(candidates),
+            "eligible": len(eligible_candidates),
+            "rejected": len(download_rejections),
+        },
+        flush=True,
+    )
+
+    candidates = eligible_candidates
+
+    relevance_engine = None
+
+    if query is not None and query.strip():
+        relevance_engine = (
+            get_local_hybrid_engine().relevance_engine
+        )
+
+    report["results"] = rank_external_candidates(
+        candidates=candidates,
+        reference_vector=reference_vector,
+        model=model,
+        preprocess=preprocess,
+        fetch_image=fetch_candidate,
+        limit=limit,
+        max_candidates=max_candidates,
+        duplicate_checker=duplicate_checker,
+        relevance_engine=relevance_engine,
+        query=query,
+        relevance_threshold=0.35,
+        verification_batch_size=2,
+    )
+
+    if duplicate_checker is not None:
+        report["duplicate_detection"] = duplicate_checker.report()
+
+    return report
+
+
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_external_image(url, fallback_url="", referer=""):
     """Fetch original image bytes, retrying temporary failures and then fallback."""
     import time
+    from PIL import Image
     from urllib.parse import urlsplit, urlunsplit
+
+    import os
+
+    disk_cache = None
+    cache_key = None
+
+    if os.environ.get("VF_EXTERNAL_CACHE", "0") == "1":
+        try:
+            import external_image_cache as disk_cache
+
+            cache_key = disk_cache.make_key(
+                url, fallback_url, referer
+            )
+
+            cached_bytes = disk_cache.load_image(
+                cache_key
+            )
+
+            if cached_bytes is not None:
+                print(
+                    "EXTERNAL IMAGE CACHE HIT",
+                    flush=True,
+                )
+                return cached_bytes
+
+            print(
+                "EXTERNAL IMAGE CACHE MISS",
+                flush=True,
+            )
+
+        except Exception as exc:
+            print(
+                "EXTERNAL CACHE READ ERROR:",
+                type(exc).__name__,
+                flush=True,
+            )
 
     headers = {
         "User-Agent": (
@@ -264,8 +583,21 @@ def fetch_external_image(url, fallback_url="", referer=""):
     def clean_image_url(value):
         if not value:
             return ""
+
         parts = urlsplit(value)
-        return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            return ""
+
+        # Preserve query parameters because some providers use signed URLs.
+        # Remove fragments because they are not needed for HTTP requests.
+        return urlunsplit((
+            parts.scheme,
+            parts.netloc,
+            parts.path,
+            parts.query,
+            "",
+        ))
 
     last_error = None
     candidates = [
@@ -277,19 +609,27 @@ def fetch_external_image(url, fallback_url="", referer=""):
         if not candidate:
             continue
 
-        for attempt in range(3):
+        for attempt in range(2):
             try:
-                response = requests.get(
+                import os
+
+                if os.environ.get("VF_HTTP_REUSE", "0") == "1":
+                    from external_http_session import reusable_get
+                    request_get = reusable_get
+                else:
+                    request_get = requests.get
+
+                response = request_get(
                     candidate,
                     headers=headers,
-                    timeout=25,
+                    timeout=(3, 5),
                 )
 
                 if response.status_code == 429 or response.status_code >= 500:
-                    if attempt < 2:
+                    if attempt < 1:
                         retry_after = response.headers.get("Retry-After", "")
                         try:
-                            delay = min(float(retry_after), 10)
+                            delay = min(float(retry_after), 1)
                         except (ValueError, TypeError):
                             delay = 2 ** attempt
                         time.sleep(max(delay, 1))
@@ -299,13 +639,74 @@ def fetch_external_image(url, fallback_url="", referer=""):
                 content_type = response.headers.get("Content-Type", "").lower()
                 if not content_type.startswith("image/"):
                     raise ValueError("The server did not return image data.")
-                return response.content
+                from io import BytesIO
+                from PIL import Image
+                from external_sources.importer import (
+                    MAX_IMAGE_BYTES,
+                    MAX_IMAGE_PIXELS,
+                    SUPPORTED_FORMATS,
+                )
 
-            except (requests.RequestException, ValueError) as exc:
+                image_bytes = response.content
+
+                if not image_bytes:
+                    raise ValueError("Empty image response.")
+
+                if len(image_bytes) > MAX_IMAGE_BYTES:
+                    raise ValueError("Image exceeds import size limit.")
+
+                with Image.open(BytesIO(image_bytes)) as probe:
+
+                    if probe.format not in SUPPORTED_FORMATS:
+                        raise ValueError("Unsupported image format.")
+
+                    width, height = probe.size
+
+                    if (
+                        width <= 0
+                        or height <= 0
+                        or width * height > MAX_IMAGE_PIXELS
+                    ):
+                        raise ValueError("Invalid image dimensions.")
+
+                    probe.verify()
+
+                with Image.open(BytesIO(image_bytes)) as decoded:
+                    decoded.load()
+
+                if disk_cache is not None and cache_key is not None:
+                    try:
+                        disk_cache.save_image(cache_key, image_bytes)
+                    except Exception as exc:
+                        print(
+                            "EXTERNAL CACHE WRITE ERROR:",
+                            type(exc).__name__,
+                            flush=True,
+                        )
+                return image_bytes
+
+            except (
+                requests.RequestException,
+                ValueError,
+                OSError,
+                Image.DecompressionBombError,
+            ) as exc:
                 last_error = exc
                 status = getattr(getattr(exc, "response", None), "status_code", None)
-                if status == 429 or (status and status >= 500):
-                    if attempt < 2:
+                temporary_failure = isinstance(
+                    exc,
+                    (
+                        requests.exceptions.Timeout,
+                        requests.exceptions.ConnectionError,
+                    ),
+                )
+
+                if (
+                    temporary_failure
+                    or status == 429
+                    or (status and status >= 500)
+                ):
+                    if attempt < 1:
                         time.sleep(2 ** attempt)
                         continue
                 break
@@ -322,21 +723,204 @@ def clean_metadata_text(value):
     return " ".join(value.split()).strip()
 
 
+def exclude_previously_imported_external_results(results):
+    """Hide external assets already imported into the local image library."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    imported_assets = set()
+    imported_sources = set()
+    imported_urls = set()
+
+    def clean_url(value):
+        if not value:
+            return ""
+        try:
+            parts = urlsplit(str(value).strip())
+            if parts.scheme not in ("http", "https") or not parts.netloc:
+                return ""
+            return urlunsplit((
+                parts.scheme.casefold(),
+                parts.netloc.casefold(),
+                parts.path.rstrip("/"),
+                parts.query,
+                "",
+            ))
+        except ValueError:
+            return ""
+
+    image_dir = PROJECT / "images"
+
+    for sidecar in image_dir.glob("external_*.json"):
+        try:
+            metadata = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+
+        provider = str(metadata.get("provider") or "").casefold().strip()
+        asset_id = str(metadata.get("provider_asset_id") or "").strip()
+
+        if provider and asset_id:
+            imported_assets.add((provider, asset_id))
+
+        source_url = clean_url(metadata.get("source_url"))
+        image_url = clean_url(metadata.get("image_url"))
+
+        if provider and source_url:
+            imported_sources.add((provider, source_url))
+
+        if provider and image_url:
+            imported_urls.add((provider, image_url))
+
+    filtered = []
+
+    for item in results:
+        provider = str(item.get("provider") or "").casefold().strip()
+        asset_id = str(item.get("provider_asset_id") or "").strip()
+        source_url = clean_url(item.get("source_url"))
+        image_url = clean_url(item.get("image_url"))
+
+        already_imported = (
+            (provider and asset_id and (provider, asset_id) in imported_assets)
+            or (provider and source_url and (provider, source_url) in imported_sources)
+            or (provider and image_url and (provider, image_url) in imported_urls)
+        )
+
+        if not already_imported:
+            filtered.append(item)
+
+    from external_sources.download_history import (
+        exclude_downloaded_assets,
+    )
+
+    return exclude_downloaded_assets(filtered)
+
+
 def show_external_results(results):
-    """Display external images with direct downloads and licence details."""
+    """Independent local import and browser download."""
+
+    history_warning = st.session_state.pop(
+        "external_history_warning", None
+    )
+
+    if history_warning:
+        st.warning(history_warning)
+
+    success = st.session_state.pop(
+        "external_download_success", None
+    )
+
+    if success:
+        st.success(
+            "Image added to local collection successfully."
+            if success["status"] == "imported"
+            else "Image already exists in your local collection."
+        )
+
+
     if isinstance(results, dict) and "error" in results:
         st.warning(f"External image search failed: {results['error']}")
         return
 
     if not results:
-        st.info("No external images found for this query.")
+        st.info(
+            "No external images were retrieved or passed semantic ranking."
+        )
+        return
+
+    results = exclude_previously_imported_external_results(results)
+
+    results = [
+        item for item in results
+        if isinstance(item.get("_validated_image_bytes"), bytes)
+        and item["_validated_image_bytes"]
+        and image_importer._eligible_license(item)[0]
+        and image_importer._https_url(item.get("image_url"))
+    ]
+
+    if not results:
+        st.info("All matching external images are already in your library.")
         return
 
     st.markdown("### Additional image results")
     st.caption(
-        "External results · Licence and creator information is provided "
-        "where available. Check the source page for full licence terms."
+        "Add images to your local collection or download them "
+        "to your device independently."
     )
+
+    def import_on_download(item, image_bytes, result_key):
+        """Import into VectorForge without saving to Desktop."""
+
+        try:
+            metadata = {
+                key: value
+                for key, value in item.items()
+                if not key.startswith("_")
+            }
+
+            result = import_external_image(
+                metadata,
+                image_bytes,
+                image_dir=PROJECT / "images",
+                mapping_file=MAPPING_FILE,
+                db=get_collection(),
+                embed_image_fn=lambda image: embed_image(
+                    image, model, preprocess
+                ),
+            )
+
+            if result["status"] not in {"imported", "duplicate"}:
+                raise RuntimeError(
+                    result.get("reason", "Library import failed.")
+                )
+
+            from external_sources.download_history import (
+                record_download,
+                asset_keys,
+            )
+
+            history_error = None
+
+            try:
+                record_download(metadata, result)
+
+            except Exception as exc:
+                history_error = str(exc)
+
+            # Remove the downloaded asset from current session results.
+            downloaded_keys = asset_keys(metadata)
+
+            st.session_state.external_results = [
+                candidate
+                for candidate in st.session_state.get(
+                    "external_results", []
+                )
+                if not downloaded_keys.intersection(
+                    asset_keys(candidate)
+                )
+            ]
+
+            if history_error:
+                st.session_state["external_history_warning"] = (
+                    "Image imported, but persistent "
+                    "import history could not be updated: "
+                    + history_error
+                )
+
+            st.session_state[result_key] = result
+            st.session_state["external_download_success"] = result
+
+            if result["status"] == "imported":
+                load_mapping.clear()
+
+        except Exception as exc:
+
+            reason = str(exc)
+
+            st.session_state[result_key] = {
+                "status": "error",
+                "reason": reason,
+            }
+
 
     columns_per_row = 4
 
@@ -347,50 +931,172 @@ def show_external_results(results):
         for offset, item in enumerate(row_results):
             with columns[offset]:
                 with st.container(border=True):
+                    thumbnail = item.get("thumbnail") or item.get("image_url")
+
+                    image_bytes = item["_validated_image_bytes"]
+
                     st.image(
-                        item["thumbnail"],
+                        image_bytes,
                         use_container_width=True,
                     )
-                    st.markdown(f"**{item['title']}**")
-                    st.caption(f"Licence: {item['license']}")
 
+                    title = clean_metadata_text(
+                        item.get("title", "Untitled image")
+                    )
+                    st.markdown(f"**{title}**")
+
+                    provider = clean_metadata_text(
+                        item.get("provider", "Unknown source")
+                    )
+                    st.caption(f"Source: {provider.title()}")
+
+                    license_name = clean_metadata_text(
+                        item.get("license", "Unknown")
+                    )
                     artist = clean_metadata_text(item.get("artist", ""))
-                    if artist and artist != "Not specified":
-                        st.caption(f"Artist: {artist}")
+                    attribution = clean_metadata_text(
+                        item.get("attribution", "")
+                    )
 
-                    image_url = item.get("image_url") or item.get("thumbnail")
-                    filename = clean_metadata_text(
-                        item.get("title", "external_image")
-                    ).replace("File:", "")
-                    filename = filename.rsplit("/", 1)[-1].replace("\\", "_")
-                    if not filename.lower().endswith(
-                        (".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg")
+                    st.caption(f"Licence: {license_name}")
+
+                    # Make important licence conditions visible on each card.
+                    compact_license = re.sub(
+                        r"[\s_-]+", "", license_name.casefold()
+                    )
+                    conditions = []
+                    if "nc" in compact_license:
+                        conditions.append("Non-commercial use only")
+                    if "nd" in compact_license:
+                        conditions.append("No derivatives")
+                    if "sa" in compact_license:
+                        conditions.append("Share-alike required")
+                    provider_metadata = item.get("provider_metadata") or {}
+                    is_verified_public_domain = (
+                        str(item.get("provider") or "").casefold() == "wikimedia"
+                        and compact_license == "publicdomain"
+                        and str(provider_metadata.get("License") or "").strip().casefold() == "pd"
+                        and str(provider_metadata.get("UsageTerms") or "").strip().casefold()
+                        == "public domain"
+                    )
+                    if (
+                        compact_license not in {"cc01.0", "cczero1.0"}
+                        and not is_verified_public_domain
                     ):
-                        filename += ".jpg"
-                    filename = re.sub(r'[<>:"/\\|?*]', "_", filename)
+                        conditions.append("Creator attribution required")
+                    if conditions:
+                        st.caption("Conditions: " + " · ".join(conditions))
 
-                    try:
-                        image_bytes = fetch_external_image(
-                            image_url,
-                            item.get("thumbnail", ""),
-                            item.get("source_url", ""),
+                    if artist and artist != "Not specified":
+                        st.caption(f"Creator: {artist}")
+
+                    if attribution:
+                        st.caption(attribution)
+
+                    image_url = item.get("image_url") or thumbnail or ""
+
+                    if not image_url:
+                        st.warning("No image URL provided.")
+                        continue
+
+                    button_id = hashlib.sha256(
+                        image_url.encode("utf-8")
+                    ).hexdigest()[:16]
+
+                    result_key = f"external_import_result_{button_id}"
+
+                    # Display the outcome of the previous click.
+                    previous = st.session_state.get(result_key)
+
+                    if previous:
+                        if previous["status"] == "imported":
+                            st.success(
+                                f"Added to local collection as image "
+                                f"#{previous['image_id']}."
+                            )
+                        elif previous["status"] == "duplicate":
+                            st.info(
+                                "This image already exists in "
+                                f"your library as image #{previous['image_id']}."
+                            )
+                        elif previous["status"] == "error":
+                            st.error(
+                                f"Library import failed: {previous['reason']}"
+                            )
+                        elif previous["status"] == "ineligible":
+                            st.warning(previous["reason"])
+
+                    eligible, reason = image_importer._eligible_license(item)
+
+                    if not eligible:
+                        st.button(
+                            "＋ Add to Local Collection",
+                            key=f"external_download_{button_id}",
+                            disabled=True,
+                            use_container_width=True,
                         )
+                        st.caption(f"Unavailable: {reason}")
+                        continue
+
+                    # Streamlit needs the bytes ready before rendering its
+                    # native browser download button. fetch_external_image
+                    # is cached, so reruns do not normally repeat the request.
+                    try:
+                        image_bytes = item["_validated_image_bytes"]
+
+                        from PIL import Image
+                        import io
+
+                        with Image.open(io.BytesIO(image_bytes)) as image:
+                            image_format = image.format
+
+                        formats = {
+                            "JPEG": (".jpg", "image/jpeg"),
+                            "PNG": (".png", "image/png"),
+                            "WEBP": (".webp", "image/webp"),
+                        }
+
+                        if image_format not in formats:
+                            raise ValueError(
+                                "Only JPEG, PNG and WEBP images are supported."
+                            )
+
+                        extension, mime_type = formats[image_format]
+
+                        filename = re.sub(
+                            r'[<>:"/\\|?*]',
+                            "_",
+                            title,
+                        ).strip(" ._") or "vectorforge_image"
+
+                        if not filename.lower().endswith(extension):
+                            filename += extension
+
+                        st.button(
+                            label="＋ Add to Local Collection",
+                            key=f"external_download_{button_id}",
+                            on_click=import_on_download,
+                            args=(item, image_bytes, result_key),
+                            use_container_width=True,
+                        )
+
                         st.download_button(
                             label="⬇ Download Image",
                             data=image_bytes,
                             file_name=filename,
-                            mime="application/octet-stream",
-                            key=f"external_download_{start}_{offset}_{hash(image_url)}",
+                            mime=mime_type,
+                            key=f"external_manual_download_{button_id}",
+                            on_click="ignore",
                             use_container_width=True,
                         )
-                    except (requests.RequestException, ValueError) as exc:
-                        st.caption("Download unavailable right now.")
 
-                    if item.get("source_url"):
-                        st.caption(
-                            "Source and full licence details are available "
-                            f"on the [image page]({item['source_url']})."
-                        )
+                    except Exception as exc:
+                        st.error(f"Image download unavailable: {exc}")
+
+                    st.caption(
+                        "Licence and attribution information is retained "
+                        "when added to your library."
+                    )
 
 def load_theme_settings():
     """Load saved custom theme colors, falling back safely."""
@@ -505,6 +1211,20 @@ st.set_page_config(
 with st.sidebar:
     st.markdown("## ◈ VectorForge")
     st.caption("AI-powered visual discovery")
+    st.divider()
+
+    if "active_page" not in st.session_state:
+        st.session_state.active_page = "Search"
+
+    if st.session_state.active_page == "Search":
+        if st.button("ⓘ About VectorForge", use_container_width=True):
+            st.session_state.active_page = "About"
+            st.rerun()
+    else:
+        if st.button("← Back to Search", use_container_width=True):
+            st.session_state.active_page = "Search"
+            st.rerun()
+
     st.divider()
 
     theme_options = list(THEMES.keys()) + ["Custom Theme"]
@@ -718,6 +1438,114 @@ st.markdown(
 # Header
 # --------------------------------------------------
 
+if st.session_state.active_page == "About":
+
+    st.caption("ABOUT · VECTORFORGE")
+    st.title("Discover images by meaning.")
+
+    st.markdown("""
+    VectorForge is an AI-powered, local-first semantic
+    image retrieval system that helps individuals and
+    organizations discover images using natural language
+    descriptions or visual references.
+
+    Instead of manually browsing folders or remembering
+    filenames, users can search for images by their
+    visual and semantic content.
+    """)
+
+    st.divider()
+    st.subheader("Real-world applications")
+
+    col1, col2, col3 = st.columns(3)
+
+    with col1:
+        with st.container(border=True):
+            st.markdown("### 🛍️ E-commerce")
+            st.write(
+                "Discover relevant product photographs "
+                "across large private image collections."
+            )
+
+        with st.container(border=True):
+            st.markdown("### 🎨 Creative agencies")
+            st.write(
+                "Retrieve existing visual assets for "
+                "design and advertising projects."
+            )
+
+    with col2:
+        with st.container(border=True):
+            st.markdown("### 📷 Photography")
+            st.write(
+                "Find photographs using descriptions "
+                "without remembering filenames."
+            )
+
+        with st.container(border=True):
+            st.markdown("### 🏢 Enterprises")
+            st.write(
+                "Search private organizational image "
+                "collections efficiently."
+            )
+
+    with col3:
+        with st.container(border=True):
+            st.markdown("### 📰 Media & journalism")
+            st.write(
+                "Discover relevant photographs from "
+                "extensive digital archives."
+            )
+
+        with st.container(border=True):
+            st.markdown("### 🖼️ Personal libraries")
+            st.write(
+                "Find personal photographs and memories "
+                "through natural language search."
+            )
+
+    st.divider()
+    st.subheader("Why VectorForge?")
+
+    st.markdown("""
+    - **Local-first retrieval:** Prioritizes locally indexed images.
+    - **Privacy:** Local image search can run on your own machine.
+    - **Offline capability:** Search indexed images without internet access.
+    - **Semantic understanding:** Search by meaning rather than filenames.
+    - **Efficient retrieval:** Uses HNSW vector indexing.
+    - **Expandable library:** Download and automatically index external images.
+    """)
+
+    st.divider()
+    st.subheader("Technology behind VectorForge")
+
+    t1, t2, t3, t4 = st.columns(4)
+
+    t1.metric("AI model", "CLIP")
+    t2.metric("Dimensions", "512")
+    t3.metric("Index", "HNSW")
+    t4.metric("Engine", "C++")
+
+    st.divider()
+    st.subheader("Research & development")
+
+    st.write(
+        "VectorForge explores improvements in semantic "
+        "image retrieval, scene understanding, relationship "
+        "matching, relevance filtering and search efficiency."
+    )
+
+    st.caption(
+        "Scene-aware retrieval and advanced hybrid ranking "
+        "are currently under research and development."
+    )
+
+    st.divider()
+    st.caption("VectorForge · Intelligent visual discovery")
+
+    st.stop()
+
+
 st.caption("AI · VECTOR SEARCH · CLIP")
 st.title("Find images by meaning.")
 st.write(
@@ -742,6 +1570,22 @@ def load_model():
     tokenizer = open_clip.get_tokenizer("ViT-B-32")
 
     return model, preprocess, tokenizer
+
+
+@st.cache_resource
+def get_local_hybrid_engine():
+    from local_hybrid_search import LocalHybridSearch
+    return LocalHybridSearch()
+
+
+@st.cache_resource
+def get_collection():
+    """Reuse one persistent VectorForge collection across Streamlit sessions."""
+    return vf.Collection(
+        dim=512,
+        metric="cosine",
+        path=str(DB_DIR),
+    )
 
 
 @st.cache_data
@@ -776,15 +1620,30 @@ def embed_image(image, model, preprocess):
     return vector.squeeze(0).numpy()
 
 
+@st.cache_resource
+def load_caption_model():
+    """Load BLIP lazily and share it across Streamlit sessions."""
+    from transformers import BlipForConditionalGeneration, BlipProcessor
+    model_id = "Salesforce/blip-image-captioning-base"
+    processor = BlipProcessor.from_pretrained(model_id)
+    caption_model = BlipForConditionalGeneration.from_pretrained(model_id)
+    caption_model.eval()
+    return processor, caption_model
+
+
+def generate_image_caption(image):
+    """Generate a concise editable caption for online image discovery."""
+    processor, caption_model = load_caption_model()
+    inputs = processor(images=image.convert("RGB"), return_tensors="pt")
+    with torch.no_grad():
+        output = caption_model.generate(**inputs, max_new_tokens=40, num_beams=3)
+    return processor.decode(output[0], skip_special_tokens=True).strip()
+
+
 def get_image_path(key):
-    if key.startswith("coco/"):
-        return (
-            PROJECT
-            / "datasets"
-            / "coco"
-            / "images"
-            / key.split("/", 1)[1]
-        )
+    if key.startswith(("coco/", "visual_genome/")):
+        dataset, filename = key.split("/", 1)
+        return PROJECT / "datasets" / dataset / "images" / filename
 
     return PROJECT / "images" / key
 
@@ -793,7 +1652,65 @@ def get_image_path(key):
 # Premium results grid
 # --------------------------------------------------
 
+def prepare_grouped_results(results, mapping, db, limit):
+    from result_grouping import group_local_results
+
+    try:
+        with st.spinner("Grouping related image variants..."):
+            groups = group_local_results(
+                results,
+                mapping,
+                limit=limit,
+                db=db,
+            )
+
+        return groups
+
+    except Exception as exc:
+        st.warning(
+            f"Image grouping unavailable: {exc}"
+        )
+
+        id_to_key = {
+            int(image_id): key
+            for key, image_id in mapping.items()
+        }
+
+        groups = []
+
+        for result in results:
+            image_id = int(result[0])
+            key = id_to_key.get(image_id)
+
+            if key is None:
+                continue
+
+            if not get_image_path(key).is_file():
+                continue
+
+            groups.append({
+                "representative": {
+                    "image_id": image_id,
+                    "image_key": key,
+                    "distance": float(result[1]),
+                },
+                "variants": [],
+            })
+
+            if len(groups) >= limit:
+                break
+
+        return groups
+
+
 def show_results(results, mapping):
+    local_groups = st.session_state.get("local_groups", [])
+
+    variants_by_id = {
+        int(group["representative"]["image_id"]):
+        group["variants"]
+        for group in local_groups
+    }
     id_to_key = {
         int(image_id): key
         for key, image_id in mapping.items()
@@ -898,6 +1815,69 @@ def show_results(results, mapping):
                         use_container_width=True,
                     )
 
+                    variants = variants_by_id.get(image_id, [])
+
+                    if variants:
+                        with st.expander(
+                            f"View {len(variants)} related variant(s)"
+                        ):
+                            st.caption(
+                                "Related versions of this photograph. "
+                                "All original files are preserved."
+                            )
+
+                            for variant in variants:
+                                variant_id = variant["image_id"]
+
+                                variant_path = get_image_path(
+                                    variant["image_key"]
+                                )
+
+                                if not variant_path.is_file():
+                                    continue
+
+                                relationship = variant.get(
+                                    "relationship", "related"
+                                )
+
+                                relationship_label = {
+                                    "minor_crop": "Cropped variant",
+                                    "full_duplicate_candidate":
+                                        "Similar version",
+                                }.get(
+                                    relationship,
+                                    "Related variant",
+                                )
+
+                                st.image(
+                                    str(variant_path),
+                                    width="stretch",
+                                )
+
+                                st.caption(relationship_label)
+
+                                st.caption(
+                                    f"Cosine distance: "
+                                    f"{variant['distance']:.4f}"
+                                )
+
+                                variant_mime, _ = (
+                                    mimetypes.guess_type(
+                                        str(variant_path)
+                                    )
+                                )
+
+                                st.download_button(
+                                    label="Download variant",
+                                    data=variant_path.read_bytes(),
+                                    file_name=variant_path.name,
+                                    mime=variant_mime or
+                                        "application/octet-stream",
+                                    key=f"variant_download_{image_id}_{variant_id}",
+                                    use_container_width=True,
+                                )
+
+
 
 # Initialize app
 # --------------------------------------------------
@@ -960,190 +1940,647 @@ def clear_results_on_query_change():
     st.session_state.search_label = ""
     st.session_state.external_results = None
     st.session_state.external_query = ""
+    st.session_state.local_groups = []
+    st.session_state.local_hybrid_report = None
+
+    st.session_state.pop("external_download_success", None)
+    st.session_state.pop("external_history_warning", None)
+    st.session_state.pop("query_analysis", None)
 
 
-mode = st.radio(
-    "Search method",
-    ["Text Search", "Image Search"],
-    horizontal=True,
-)
-
-if mode == "Text Search":
-    st.markdown(
-        "### Describe what you're looking for"
+@st.cache_resource(show_spinner=False)
+def load_intelligent_query_engine():
+    from intelligent_query_engine import (
+        get_intelligent_query_engine
     )
 
-    query = st.text_input(
-        "Text query",
-        placeholder="e.g. a cat sitting on a sofa",
-        label_visibility="collapsed",
-        key="text_query",
+    return get_intelligent_query_engine()
+
+
+def prepare_intelligent_query(query, bypass=False):
+
+    original = query.strip()
+
+    fallback = {
+        "original_query": original,
+        "effective_query": original,
+        "status": "unchanged",
+        "method": "none",
+        "changes": [],
+        "suggestions": [],
+        "processing_ms": 0.0,
+        "requires_confirmation": False,
+        "retrieval_allowed": bool(original),
+    }
+
+    if bypass:
+        fallback["method"] = "user_override"
+
+        # Preserve correction choices without
+        # changing the user's requested query.
+        try:
+            engine = load_intelligent_query_engine()
+            previous = engine.process(original)
+
+            # Explicit selection must not bypass detected
+            # spelling or spacing errors.
+            lexical_methods = {
+                "spelling",
+                "contextual_spelling",
+                "safe_segmentation",
+                "segmentation",
+                "joint",
+            }
+
+            lexical_error = (
+                previous.get("method") in lexical_methods
+                and previous.get("status") in {
+                    "corrected", "suggestion"
+                }
+            ) or any(
+                item.get("type") in {
+                    "spelling", "joint_correction"
+                }
+                for item in previous.get("suggestions", [])
+            )
+
+            if lexical_error:
+                fallback["retrieval_allowed"] = False
+                fallback["method"] = "invalid_original"
+
+            suggestions = list(
+                previous.get("suggestions") or []
+            )
+
+            corrected = previous.get(
+                "effective_query", original
+            )
+
+            if corrected != original:
+
+                if not any(
+                    item.get("query") == corrected
+                    for item in suggestions
+                ):
+                    suggestions.insert(
+                        0,
+                        {"query": corrected},
+                    )
+
+            fallback["suggestions"] = suggestions[:3]
+
+        except Exception as exc:
+
+            print(
+                "OVERRIDE SUGGESTIONS UNAVAILABLE:",
+                exc,
+                flush=True,
+            )
+
+        return fallback
+
+    try:
+        engine = load_intelligent_query_engine()
+        from query_confirmation import (
+            apply_query_confirmation,
+        )
+
+        return apply_query_confirmation(
+            engine.process(original)
+        )
+
+    except Exception as exc:
+
+        print(
+            f"QUERY UNDERSTANDING FALLBACK: {exc}",
+            flush=True,
+        )
+
+        fallback["method"] = "fallback"
+        fallback["retrieval_allowed"] = False
+
+        return fallback
+
+
+search_controls = st.container()
+results_placeholder = st.empty()
+
+results_placeholder.empty()
+
+with search_controls:
+    mode = st.radio(
+        "Search method",
+        ["Text Search", "Image Search"],
+        horizontal=True,
         on_change=clear_results_on_query_change,
     )
 
-    st.caption(
-        "Examples: a cat · a red car · a dog in a park"
-    )
+    if mode == "Text Search":
+        st.markdown(
+            "### Describe what you're looking for"
+        )
+
+        query = st.text_input(
+            "Text query",
+            placeholder="e.g. a cat sitting on a sofa",
+            label_visibility="collapsed",
+            key="text_query",
+            on_change=clear_results_on_query_change,
+        )
+
+        st.caption(
+            "Examples: a cat · a red car · a dog in a park"
+        )
 
 
-    if st.button(
-        "⌕ Search images",
-        type="primary",
-    ):
-        if not query.strip():
-            st.warning("Enter a description first.")
+        if st.button(
+            "⌕ Search images",
+            type="primary",
+        ):
+            results_placeholder.empty()
+            clear_results_on_query_change()
+            st.session_state["_pending_text_search"] = {
+                "query": query.strip(),
+                "bypass": False,
+            }
+            st.rerun()
 
-        else:
-            # Reset previous results before starting a new search.
-            st.session_state.search_results = None
-            st.session_state.search_label = ""
-            st.session_state.external_results = None
-            st.session_state.external_query = ""
+        if "_pending_text_search" in st.session_state:
+            pending = st.session_state.pop(
+                "_pending_text_search"
+            )
 
-            try:
-                with st.spinner("Preparing your search..."):
-                    vector = embed_text(
-                        query.strip(),
-                        model,
-                        tokenizer,
-                    )
-            except Exception as exc:
-                st.error(f"Could not prepare search: {exc}")
+            if isinstance(pending, dict):
+                query = pending["query"]
+                bypass_correction = pending.get("bypass", False)
             else:
-                local_results = []
-                local_error = None
+                query = str(pending)
+                bypass_correction = False
 
-                try:
-                    with st.spinner("Searching your image library..."):
-                        with vf.Collection(
-                            dim=512,
-                            metric="cosine",
-                            path=str(DB_DIR),
-                        ) as db:
-                            local_results = db.search(
-                                vector,
-                                k=result_count,
-                            )
-                except Exception as exc:
-                    local_error = exc
+            if not query.strip():
+                st.warning("Enter a description first.")
 
-                # Keep only local matches below the relevance cutoff.
-                local_distance_threshold = 0.72
-                relevant_local_results = [
-                    result
-                    for result in local_results
-                    if len(result) > 1
-                    and float(result[1]) <= local_distance_threshold
-                ]
+            else:
+                clear_results_on_query_change()
 
-                st.session_state.search_results = relevant_local_results
-                st.session_state.search_label = (
-                    f"Local matches: {query.strip()}"
+                analysis = prepare_intelligent_query(
+                    query,
+                    bypass=bypass_correction,
                 )
 
-                # Fill remaining slots from Wikimedia, even if the
-                # local database is unavailable in the cloud.
-                remaining_slots = max(
-                    0, result_count - len(relevant_local_results)
+                st.session_state.query_analysis = analysis
+
+                query = analysis["effective_query"]
+
+                print(
+                    "QUERY UNDERSTANDING:",
+                    {
+                        "original": analysis["original_query"],
+                        "effective": query,
+                        "status": analysis["status"],
+                        "method": analysis["method"],
+                        "processing_ms": analysis["processing_ms"],
+                        "requires_confirmation": analysis.get(
+                            "requires_confirmation", False
+                        ),
+                        "retrieval_allowed": analysis.get(
+                            "retrieval_allowed", False
+                        ),
+                    },
+                    flush=True,
                 )
 
-                if remaining_slots > 0:
-                    try:
-                        with st.spinner(
-                            "Finding additional relevant images..."
-                        ):
-                            st.session_state.external_results = (
-                                search_wikimedia_images(
-                                    query.strip(),
-                                    limit=remaining_slots,
-                                )
-                            )
-                            st.session_state.external_query = query.strip()
-                    except Exception as exc:
-                        st.warning(f"External image search failed: {exc}")
+                awaiting_confirmation = bool(
+                    analysis.get("requires_confirmation")
+                )
 
-                if local_error is not None:
-                    st.caption(
-                        "Your local image library is unavailable here; "
-                        "showing external results where available."
+                if awaiting_confirmation:
+                    print(
+                        "QUERY CONFIRMATION REQUIRED:",
+                        query,
+                        flush=True,
+                    )
+                elif not analysis.get("retrieval_allowed", False):
+
+                    print(
+                        "QUERY RETRIEVAL BLOCKED:",
+                        query,
+                        flush=True,
                     )
 
-else:
-    st.markdown(
-        "### Find visually similar images"
-    )
+                else:
+                    prefetched_pages = start_external_prefetch(query)
 
-    st.caption(
-        "Upload a reference image to find visually "
-        "related images in your collection."
-    )
+                    try:
+                        with st.spinner("Preparing your search..."):
+                            vector = embed_text(
+                                query.strip(),
+                                model,
+                                tokenizer,
+                            )
+                    except Exception as exc:
+                        st.error(f"Could not prepare search: {exc}")
+                    else:
+                        local_error = None
+                        local_groups = []
+                        db = None
 
-    uploaded_file = st.file_uploader(
-        "Choose a reference image",
-        type=["jpg", "jpeg", "png", "webp"],
-    )
+                        st.session_state.local_hybrid_report = None
 
-    if uploaded_file is not None:
-        try:
-            uploaded_image = Image.open(
-                uploaded_file
-            ).convert("RGB")
+                        try:
+                            with st.spinner(
+                                "Searching and verifying local images..."
+                            ):
+                                db = get_collection()
 
-            st.image(
-                uploaded_image,
-                caption="Your reference image",
-                width=280,
+                                hybrid_engine = get_local_hybrid_engine()
+
+                                hybrid_report = hybrid_engine.search(
+                                    query=query.strip(),
+                                    vector=vector,
+                                    db=db,
+                                    mapping=mapping,
+                                    target=result_count,
+                                    max_candidates=40,
+                                    batch_size=2,
+                                    threshold=0.35,
+                                    clip_model=model,
+                                    clip_tokenizer=tokenizer,
+                                )
+
+                                print(
+                                    "LOCAL VISUAL VERIFICATION:",
+                                    {
+                                        key: hybrid_report.get(key)
+                                        for key in (
+                                            "visual_verification_enabled",
+                                            "retrieved_candidates",
+                                            "verified_candidates",
+                                            "visual_checked",
+                                            "visual_rejected",
+                                            "visual_errors",
+                                            "visual_detector_calls",
+                                            "stored_vector_reads",
+                                            "returned_results",
+                                            "total_seconds",
+                                        )
+                                    },
+                                    flush=True,
+                                )
+
+                                local_groups = hybrid_report["groups"]
+
+                                st.session_state.local_hybrid_report = (
+                                    hybrid_report
+                                )
+
+                        except Exception as exc:
+                            local_error = exc
+
+                            st.warning(
+                                f"Local hybrid search failed: {exc}"
+                            )
+
+                        st.session_state.local_groups = local_groups
+
+                        st.session_state.search_results = [
+                            (
+                                group["representative"]["image_id"],
+                                group["representative"]["distance"],
+                            )
+                            for group in local_groups
+                        ]
+                        st.session_state.search_label = (
+                            f"Local matches: {query.strip()}"
+                        )
+
+
+                        # Fill remaining slots using all configured providers.
+                        remaining_slots = max(
+                            0, result_count - len(local_groups)
+                        )
+
+                        if remaining_slots > 0:
+                            try:
+                                with st.spinner(
+                                    "Finding additional images across external sources..."
+                                ):
+                                    external_report = search_external_adaptively(
+                                        query.strip(),
+                                        vector,
+                                        model,
+                                        preprocess,
+                                        limit=remaining_slots,
+                                        verify_query=query.strip(),
+                                        prefetched_pages=prefetched_pages,
+                                    )
+
+                                    st.session_state.external_results = (
+                                        external_report["results"]
+                                    )
+                                    st.session_state.external_query = query.strip()
+
+                                    for provider, error in external_report[
+                                        "provider_errors"
+                                    ].items():
+                                        print(
+                                            f"EXTERNAL PROVIDER | {provider}: {error}",
+                                            flush=True,
+                                        )
+
+                            except Exception as exc:
+                                st.warning(f"External image search failed: {exc}")
+
+                        if local_error is not None:
+                            st.caption(
+                                "Your local image library is unavailable here; "
+                                "showing external results where available."
+                            )
+
+    else:
+        st.markdown("### Find visually similar images")
+        st.caption(
+            "Upload a reference image. VectorForge will caption it, search "
+            "your local collection, and automatically discover related images online."
+        )
+        uploaded_file = st.file_uploader(
+            "Choose a reference image",
+            type=["jpg", "jpeg", "png", "webp"],
+            key="image_reference_upload",
+        )
+        if uploaded_file is not None:
+            try:
+                uploaded_bytes = uploaded_file.getvalue()
+                uploaded_image = Image.open(uploaded_file).convert("RGB")
+                image_fingerprint = hashlib.sha256(uploaded_bytes).hexdigest()
+                st.image(uploaded_image, caption="Your reference image", width=280)
+
+                if st.session_state.get("captioned_image_hash") != image_fingerprint:
+                    st.session_state["captioned_image_hash"] = image_fingerprint
+                    st.session_state["image_online_query"] = ""
+                    try:
+                        with st.spinner("Generating an image description..."):
+                            generated_caption = generate_image_caption(uploaded_image)
+                        st.session_state["image_online_query"] = generated_caption
+                        st.session_state["caption_generation_error"] = ""
+                    except Exception as exc:
+                        st.session_state["caption_generation_error"] = str(exc)
+
+                if st.session_state.get("caption_generation_error"):
+                    st.info(
+                        "Automatic captioning is unavailable right now. "
+                        "You can still enter a description for online discovery."
+                    )
+
+                online_query = st.text_input(
+                    "Generated caption (you can edit this)",
+                    placeholder="Describe the objects and scene in the image",
+                    help=(
+                        "VectorForge generates this caption automatically. "
+                        "You can edit it; the edited text is used for Wikimedia search."
+                    ),
+                    key="image_online_query",
+                )
+
+                if st.button("⌕ Find similar images", type="primary"):
+                    results_placeholder.empty()
+                    clear_results_on_query_change()
+                    st.session_state["_pending_image_search"] = image_fingerprint
+                    st.rerun()
+
+                if st.session_state.pop(
+                    "_pending_image_search", None
+                ) == image_fingerprint:
+                    clear_results_on_query_change()
+
+                    prefetched_pages = start_external_prefetch(
+                        online_query
+                    )
+
+                    local_error = None
+                    results = []
+                    vector = None
+                    db = None
+                    try:
+                        with st.spinner("Comparing visual embeddings..."):
+                            vector = embed_image(uploaded_image, model, preprocess)
+                            db = get_collection()
+                            results = db.search(
+                                vector,
+                                k=min(len(mapping), result_count * 2),
+                            ) if mapping else []
+                    except Exception as exc:
+                        local_error = exc
+
+                    local_groups = prepare_grouped_results(
+                        results,
+                        mapping,
+                        db,
+                        limit=result_count,
+                    )
+
+                    st.session_state.local_groups = local_groups
+
+                    st.session_state.search_results = [
+                        (
+                            group["representative"]["image_id"],
+                            group["representative"]["distance"],
+                        )
+                        for group in local_groups
+                    ]
+
+                    remaining_slots = max(
+                        0, result_count - len(local_groups)
+                    )
+                    st.session_state.search_label = "Visually similar images in your library"
+
+
+                    # Prioritize local groups.
+                    # Image relevance calibration remains pending.
+                    if (
+                        remaining_slots > 0
+                        and online_query.strip()
+                        and vector is not None
+                    ):
+                        try:
+                            with st.spinner(
+                                "Searching Wikimedia and Openverse for related images..."
+                            ):
+                                external_report = search_external_adaptively(
+                                    online_query.strip(),
+                                    vector,
+                                    model,
+                                    preprocess,
+                                    limit=remaining_slots,
+                                    prefetched_pages=prefetched_pages,
+                                )
+
+                                st.session_state.external_results = (
+                                    external_report["results"]
+                                )
+                                st.session_state.external_query = online_query.strip()
+
+                                for provider, error in external_report[
+                                    "provider_errors"
+                                ].items():
+                                    print(
+                                        f"EXTERNAL PROVIDER | {provider}: {error}",
+                                        flush=True,
+                                    )
+
+                        except Exception as exc:
+                            st.warning(f"External image search failed: {exc}")
+                    elif remaining_slots == 0:
+                        pass
+                    elif not online_query.strip():
+                        st.info("Add a short description above to enable online discovery.")
+                    else:
+                        st.warning(
+                            "External results could not be ranked because "
+                            "the reference image embedding failed."
+                        )
+                    if local_error is not None:
+                        st.warning(f"Local image search failed: {local_error}")
+            except Exception as exc:
+                st.error(f"Could not process image: {exc}")
+
+with results_placeholder.container():
+
+    analysis = st.session_state.get("query_analysis")
+
+    if analysis:
+
+        original = analysis["original_query"]
+        effective = analysis["effective_query"]
+
+        if original != effective:
+
+            st.success(
+                f"Showing results for: {effective}"
             )
 
             if st.button(
-                "⌕ Find similar images",
-                type="primary",
+                f"Search instead for: {original}",
+                key="query_original_override",
             ):
-                with st.spinner(
-                    "Comparing visual embeddings..."
-                ):
-                    vector = embed_image(
-                        uploaded_image,
-                        model,
-                        preprocess,
-                    )
 
-                    with vf.Collection(
-                        dim=512,
-                        metric="cosine",
-                        path=str(DB_DIR),
-                    ) as db:
-                        results = db.search(
-                            vector,
-                            k=result_count,
-                        )
+                clear_results_on_query_change()
 
-                st.session_state.search_results = results
-                st.session_state.search_label = (
-                    "Visually similar images"
-                )
+                st.session_state["_pending_text_search"] = {
+                    "query": original,
+                    "bypass": True,
+                }
 
-        except Exception as exc:
-            st.error(
-                f"Could not process image: {exc}"
+                st.rerun()
+
+        elif analysis["method"] == "invalid_original":
+
+            st.info(
+                "No matching images found for the original "
+                "query. Please select a corrected suggestion."
             )
 
-if st.session_state.search_results is not None:
-    st.markdown(
-        f"#### {st.session_state.search_label}"
-    )
-    show_results(
-        st.session_state.search_results,
-        mapping,
-    )
+        elif analysis["method"] == "user_override":
+
+            st.caption(
+                f"Searching exactly as requested: {effective}"
+            )
+
+            from strict_relationship_eligibility import (
+                requires_relationship_verification,
+            )
+
+            from scene_query_profile import profile_query
+
+            report = st.session_state.get(
+                "local_hybrid_report"
+            )
+
+            if (
+                report is not None
+                and requires_relationship_verification(
+                    profile_query(effective)
+                )
+                and not st.session_state.get("local_groups")
+                and not st.session_state.get("external_results")
+            ):
+
+                st.info(
+                    "No verified matching images found. "
+                    "The requested relationship could not "
+                    "be established with the available evidence."
+                )
+
+        elif analysis["method"] == "fallback":
+
+            st.caption(
+                "Query assistance is temporarily unavailable. "
+                "Please retry your search."
+            )
+
+        suggestions = analysis.get("suggestions", [])
+
+        if suggestions:
+
+            st.markdown("**Did you mean:**")
+
+            for index, suggestion in enumerate(suggestions):
+
+                suggested_query = suggestion["query"]
+
+                if st.button(
+                    suggested_query,
+                    key=f"query_suggestion_{index}",
+                ):
+
+                    clear_results_on_query_change()
+
+                    st.session_state["_pending_text_search"] = {
+                        "query": suggested_query,
+                        "bypass": True,
+                    }
+
+                    st.rerun()
+
+        if (
+            analysis["status"] == "suggestion"
+            and suggestions
+        ):
+
+            if st.button(
+                f"Search original query: {original}",
+                key="query_confirm_original",
+            ):
+
+                clear_results_on_query_change()
+
+                st.session_state["_pending_text_search"] = {
+                    "query": original,
+                    "bypass": True,
+                }
+
+                st.rerun()
+
+            st.info(
+                "Select a suggestion or continue with "
+                "your original query to view images."
+            )
+
+    if st.session_state.search_results is not None:
+        st.markdown(
+            f"#### {st.session_state.search_label}"
+        )
+        show_results(
+            st.session_state.search_results,
+            mapping,
+        )
 
 
-if st.session_state.external_results is not None:
-    st.caption(
-        f"External search query: {st.session_state.external_query}"
-    )
-    show_external_results(st.session_state.external_results)
-
+    if st.session_state.external_results is not None:
+        st.caption(
+            f"External search query: {st.session_state.external_query}"
+        )
+        show_external_results(st.session_state.external_results)
 
 # Footer
 # --------------------------------------------------

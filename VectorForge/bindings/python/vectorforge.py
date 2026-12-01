@@ -56,6 +56,15 @@ def _load():
                             ctypes.POINTER(ctypes.c_char_p), ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
     L.vf_delete.restype = ctypes.c_int
     L.vf_delete.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_char_p, ctypes.c_size_t]
+    L.vf_get.restype = ctypes.c_int
+    L.vf_get.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint64,
+        c_float_p,
+        ctypes.c_uint32,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
     L.vf_search.restype = ctypes.c_int64
     L.vf_search.argtypes = [ctypes.c_void_p, c_float_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_char_p,
                             ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64), c_float_p, ctypes.c_char_p, ctypes.c_size_t]
@@ -110,6 +119,34 @@ class Collection:
     def delete(self, id: int) -> bool:
         err = ctypes.create_string_buffer(_ERRLEN)
         return self._check(self._L.vf_delete(self._h, id, err, _ERRLEN), err) == 1
+
+    def get(self, id: int):
+        """Retrieve a stored vector, or None if the ID is missing."""
+        if not self._h:
+            raise VectorForgeError("collection is closed")
+
+        if not isinstance(id, int) or not 0 <= id < 2**64:
+            raise VectorForgeError("invalid vector ID")
+
+        out = (ctypes.c_float * self.dim)()
+        err = ctypes.create_string_buffer(_ERRLEN)
+
+        rc = self._check(
+            self._L.vf_get(
+                self._h,
+                id,
+                out,
+                self.dim,
+                err,
+                _ERRLEN,
+            ),
+            err,
+        )
+
+        if rc == 0:
+            return None
+
+        return list(out)
 
     def search(self, vector: Sequence[float], k: int = 10, ef: int = 64,
                filter: Optional[Tuple[str, str]] = None) -> List[Tuple[int, float]]:

@@ -49,6 +49,26 @@ int vf_delete(vf_collection* c, uint64_t id, char* err, size_t n) {
   return guarded(err, n, [&] { return c->impl->erase(id) ? 1 : 0; });
 }
 
+int vf_get(vf_collection* c, uint64_t id, float* out,
+           uint32_t dim, char* err, size_t n) {
+  return guarded(err, n, [&] {
+    if (!c || !c->impl || !out)
+      throw vf::InvalidArgument("invalid collection or output buffer");
+
+    if (dim != c->impl->config().dim)
+      throw vf::InvalidArgument("dimension mismatch");
+
+    std::vector<float> values;
+
+    if (!c->impl->get(id, &values))
+      return 0;
+
+    std::memcpy(out, values.data(), dim * sizeof(float));
+
+    return 1;
+  });
+}
+
 int64_t vf_search(vf_collection* c, const float* q, uint32_t dim, uint32_t k, uint32_t ef, const char* fk, const char* fv,
                   uint64_t* out_ids, float* out_dist, char* err, size_t n) {
   return guarded(err, n, [&]() -> int {
