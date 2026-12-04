@@ -328,54 +328,57 @@ def prepare_cloud_assets(
 
 
 def connect_resource_paths(project, activated):
-    """Connect activated assets without replacing existing files."""
+    """Restore resources while preserving tracked semantic files."""
+    import shutil
 
     project = Path(project).resolve()
     activated = Path(activated).resolve()
 
-    names = [
-        "images",
-        "datasets",
-        "data",
-        "image_ids.json"
+    operations = [
+        ("images", True),
+        ("datasets", True),
+        ("data/images", True),
+        ("data/blip_visual_features", True),
+        ("image_ids.json", False),
     ]
 
     pending = []
 
-    # Validate every destination before creating links.
-    for name in names:
+    for name, is_directory in operations:
         source = activated / name
         target = project / name
 
         if not source.exists():
             raise FileNotFoundError(source)
 
-        if target.is_symlink():
-            if target.resolve() != source.resolve():
-                raise RuntimeError(
-                    f"Unexpected resource link: {target}"
-                )
-            continue
-
-        if target.exists():
+        if target.exists() or target.is_symlink():
             raise FileExistsError(
                 f"Existing resource protected: {target}"
             )
 
-        pending.append((source, target))
+        pending.append((source, target, is_directory))
 
     created = []
 
     try:
-        for source, target in pending:
-            target.symlink_to(
-                source,
-                target_is_directory=source.is_dir()
-            )
+        for source, target, is_directory in pending:
+            target.parent.mkdir(parents=True, exist_ok=True)
 
-            created.append(target)
+            if is_directory:
+                target.symlink_to(
+                    source, target_is_directory=True
+                )
+                created.append(target)
+            else:
+                temporary = target.with_suffix(".cloud.partial")
+                try:
+                    shutil.copy2(source, temporary)
+                    os.replace(temporary, target)
+                    created.append(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
 
-            print(f"Resource connected: {target.name}")
+            print(f"Resource connected: {target}")
 
     except Exception:
         for target in reversed(created):
@@ -390,32 +393,40 @@ def initialize_cloud_resources(project, local_assets=None):
 
     project = Path(project).resolve()
     activated = project / ".cloud_resources_v1"
-
+    ready = activated / ".activation_complete"
     lock_path = project / ".cloud_startup.lock"
 
     with lock_path.open("a+") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
 
         try:
-            names = [
-                "images",
-                "datasets",
-                "data",
-                "image_ids.json"
-            ]
+            if ready.is_file():
+                required = [
+                    "images",
+                    "datasets",
+                    "data/images",
+                    "data/blip_visual_features",
+                    "image_ids.json",
+                ]
 
-            for name in names:
-                target = project / name
-
-                if target.is_symlink():
-                    if target.resolve() != (
-                        activated / name
-                    ).resolve():
+                for name in required:
+                    if not (project / name).exists():
                         raise RuntimeError(
-                            f"Unexpected link: {target}"
+                            f"Missing activated resource: {name}"
                         )
 
-                elif target.exists():
+                return True
+
+            for name in [
+                "images",
+                "datasets",
+                "data/images",
+                "data/blip_visual_features",
+                "image_ids.json",
+            ]:
+                target = project / name
+
+                if target.exists() or target.is_symlink():
                     raise FileExistsError(
                         f"Existing resource protected: {target}"
                     )
@@ -428,6 +439,8 @@ def initialize_cloud_resources(project, local_assets=None):
                 )
 
             connect_resource_paths(project, activated)
+
+            ready.write_text("ready\\n")
 
             print("VectorForge cloud resources ready")
 
