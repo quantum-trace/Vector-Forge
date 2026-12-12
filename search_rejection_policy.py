@@ -81,6 +81,47 @@ def verify_direction(engine, image, profile):
                 "independent_evidence": evidence,
             }
 
+        visual_evidence = evidence.get("visual_evidence") or {}
+        spatial_evidence = visual_evidence.get("spatial_evidence") or {}
+
+        if (
+            visual_evidence.get("status") == "conflicting"
+            or spatial_evidence.get("status") == "contradicted"
+        ):
+            print(
+                "RELATIONSHIP REJECTED: conflicting visual evidence",
+                flush=True,
+            )
+
+            return {
+                "accepted": False,
+                "reason": "conflicting_visual_evidence",
+                "checks": checks,
+                "independent_evidence": evidence,
+            }
+
+        if (
+            evidence.get("relationship") is not None
+            and caption_evidence.get("status") != "supported"
+        ):
+            reason = (
+                "relationship_verification_error"
+                if evidence.get("reason") == "visual_verification_error"
+                else "insufficient_relationship_evidence"
+            )
+
+            print(
+                "RELATIONSHIP WITHHELD:", reason,
+                flush=True,
+            )
+
+            return {
+                "accepted": False,
+                "reason": reason,
+                "checks": checks,
+                "independent_evidence": evidence,
+            }
+
     for relation in relations:
 
         original = float(engine.score_batch_cached(
