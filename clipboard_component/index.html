@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<style>
+body {
+    margin: 0;
+    font-family: sans-serif;
+}
+#paste-zone {
+    border: 2px dashed #888;
+    border-radius: 12px;
+    padding: 20px;
+    text-align: center;
+    color: #999;
+    cursor: pointer;
+    outline: none;
+}
+#paste-zone:focus {
+    border-color: #929bff;
+    background: rgba(146,155,255,0.08);
+}
+#status {
+    font-size: 12px;
+    margin-top: 8px;
+}
+</style>
+</head>
+<body>
+
+<div id="paste-zone" tabindex="0">
+    📋 Paste an image here (Ctrl + V)
+    <div id="status">
+        Click here, then paste a copied image or screenshot.
+    </div>
+</div>
+
+<script>
+const zone = document.getElementById("paste-zone");
+const status = document.getElementById("status");
+
+function send(type, data = {}) {
+    window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: type,
+        ...data
+    }, "*");
+}
+
+zone.addEventListener("click", () => zone.focus());
+
+document.addEventListener("paste", event => {
+    const items = event.clipboardData?.items || [];
+
+    for (const item of items) {
+        if (!item.type.startsWith("image/")) continue;
+
+        event.preventDefault();
+
+        const file = item.getAsFile();
+        if (!file) continue;
+
+        if (file.size > 10 * 1024 * 1024) {
+            status.textContent = "Image exceeds the 10 MB limit.";
+            return;
+        }
+
+        const reader = new FileReader();
+
+        reader.onload = () => {
+            send("streamlit:setComponentValue", {
+                value: {
+                    image: reader.result,
+                    timestamp: Date.now()
+                },
+                dataType: "json"
+            });
+
+            status.textContent = "Image pasted successfully.";
+        };
+
+        reader.onerror = () => {
+            status.textContent = "Could not read the image.";
+        };
+
+        reader.readAsDataURL(file);
+        return;
+    }
+
+    status.textContent = "No image found in clipboard.";
+});
+
+send("streamlit:componentReady", {apiVersion: 1});
+send("streamlit:setFrameHeight", {height: 110});
+</script>
+
+</body>
+</html>

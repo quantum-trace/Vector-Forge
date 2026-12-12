@@ -70,6 +70,8 @@ def rank_external_candidates(
     query=None,
     relevance_threshold=0.35,
     verification_batch_size=2,
+    semantic_vector=None,
+    visual_floor=0.50,
 ):
     """
     Rank external candidates against a normalized CLIP reference vector.
@@ -104,6 +106,28 @@ def rank_external_candidates(
         raise ValueError("Invalid reference embedding.")
 
     reference = reference / reference_norm
+
+    semantic_reference = None
+
+    if semantic_vector is not None:
+        semantic_reference = np.asarray(
+            semantic_vector, dtype=np.float32
+        ).reshape(-1)
+
+        norm = np.linalg.norm(semantic_reference)
+
+        if (
+            semantic_reference.shape != reference.shape
+            or not np.isfinite(semantic_reference).all()
+            or not np.isfinite(norm)
+            or norm <= 0
+        ):
+            raise ValueError("Invalid semantic embedding.")
+
+        if not 0 <= visual_floor <= 1:
+            raise ValueError("Invalid visual similarity floor.")
+
+        semantic_reference = semantic_reference / norm
 
     ranked = []
     seen_urls = set()
@@ -293,6 +317,23 @@ def rank_external_candidates(
             if not np.isfinite(similarity):
                 continue
 
+            semantic_similarity = similarity
+
+            if semantic_reference is not None:
+                if similarity < visual_floor:
+                    continue
+
+                semantic_similarity = float(
+                    np.dot(semantic_reference, vector)
+                )
+
+                if not np.isfinite(semantic_similarity):
+                    continue
+
+            semantic_similarity = max(
+                -1.0, min(1.0, semantic_similarity)
+            )
+
             if duplicate_checker is not None:
                 try:
                     is_duplicate = duplicate_checker(
@@ -313,6 +354,10 @@ def rank_external_candidates(
             result = dict(item)
             result["_validated_image_bytes"] = bytes(image_bytes)
             result["_clip_similarity"] = similarity
+            result["_semantic_similarity"] = semantic_similarity
+
+            if semantic_reference is not None:
+                result["_visual_similarity"] = similarity
             result["_clip_distance"] = 1.0 - similarity
             if verify_relevance:
                 result["_verification_image"] = image
@@ -418,7 +463,7 @@ def rank_external_candidates(
             fusion = fuse_relevance(
                 clip_similarity=max(
                     -1.0,
-                    min(1.0, item["_clip_similarity"]),
+                    min(1.0, item["_semantic_similarity"]),
                 ),
                 blip_score=score,
                 query_profile=profile,
@@ -542,6 +587,22 @@ def rank_external_candidates(
                     "_verification_vector",
                 }
             }
+
+            from search_rejection_policy import verify_direction
+
+            direction = verify_direction(
+                relevance_engine,
+                item["_verification_image"],
+                profile,
+            )
+
+            if not direction["accepted"]:
+                rejected_count += 1
+                print("EXTERNAL RELATIONSHIP REJECTED:",
+                      direction, flush=True)
+                continue
+
+            result["_direction_verification"] = direction
 
             result["_visual_verification"] = visual
 

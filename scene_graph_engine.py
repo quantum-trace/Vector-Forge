@@ -51,6 +51,10 @@ class SceneGraphEngine:
 
     def load(self):
 
+        if not self.graph_path.is_file():
+            self.graphs = {}
+            return
+
         graphs = {}
 
         with self.graph_path.open(

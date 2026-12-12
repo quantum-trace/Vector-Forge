@@ -13,12 +13,19 @@ class VisualQueryContext:
 
         base = Path(__file__).resolve().parent / "data"
 
-        vocabulary = json.loads(
-            (base / "visual_query_vocabulary.json").read_text()
+        vocabulary_path = base / "visual_query_vocabulary.json"
+        phrases_path = base / "visual_query_phrases.json"
+
+        vocabulary = (
+            json.loads(vocabulary_path.read_text(encoding="utf-8"))
+            if vocabulary_path.is_file()
+            else {"unigrams": {}, "controlled_words": []}
         )
 
-        phrases = json.loads(
-            (base / "visual_query_phrases.json").read_text()
+        phrases = (
+            json.loads(phrases_path.read_text(encoding="utf-8"))
+            if phrases_path.is_file()
+            else {"bigrams": {}, "trigrams": {}}
         )
 
         self.unigrams = vocabulary["unigrams"]

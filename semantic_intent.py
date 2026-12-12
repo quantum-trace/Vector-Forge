@@ -19,8 +19,10 @@ class SemanticIntent:
             / "semantic_relationships.json"
         )
 
-        data = json.loads(
-            path.read_text(encoding="utf-8")
+        data = (
+            json.loads(path.read_text(encoding="utf-8"))
+            if path.is_file()
+            else {"relationships": {}}
         )
 
         self.relationships = data["relationships"]

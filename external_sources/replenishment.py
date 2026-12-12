@@ -60,6 +60,7 @@ def replenish_external_results(
     processed = 0
     rounds = 0
     provider_requests = 0
+    successful_provider_requests = 0
 
     if query and target > 0:
 
@@ -195,6 +196,7 @@ def replenish_external_results(
                             normalized.append(item)
 
                         page_results.append(normalized)
+                        successful_provider_requests += 1
 
                     except Exception as exc:
 
@@ -264,9 +266,17 @@ def replenish_external_results(
     return {
         "results": accepted[:target],
         "provider_errors": provider_errors,
+        "search_status": (
+            "failed"
+            if successful_provider_requests == 0
+            else "partial"
+            if provider_errors
+            else "completed"
+        ),
         "replenishment": {
             "rounds": rounds,
             "provider_requests": provider_requests,
+            "successful_provider_requests": successful_provider_requests,
             "processed_candidates": processed,
             "requested_results": target,
             "returned_results": len(accepted),

@@ -217,6 +217,20 @@ def verify_candidates(
                         "detector_invoked": False,
                     }
 
+            if item["accepted"] and query_profile is not None:
+                from search_rejection_policy import verify_direction
+
+                direction = verify_direction(
+                    engine, candidate["image"], query_profile
+                )
+
+                item["direction_verification"] = direction
+
+                if not direction["accepted"]:
+                    item["accepted"] = False
+                    print("LOCAL RELATIONSHIP REJECTED:",
+                          direction, flush=True)
+
             if item["accepted"]:
                 accepted.append(item)
             else:

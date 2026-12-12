@@ -120,3 +120,13 @@ requirements.before_*.txt
 /*_audit.json
 /*_review.json
 /*_threads_*.json
+
+# Cloud deployment runtime resources
+.cloud_resources_v1/
+.cloud_assets.lock
+.cloud_startup.lock
+vf-assets-*/
+vf-startup-test-*/
+vf-activation-test-*/
+*.partial
+*.bak
