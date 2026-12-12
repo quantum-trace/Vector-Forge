@@ -80,13 +80,24 @@ def record_download(item, result, path=None):
         with conn:
 
             conn.executemany("""
-                INSERT OR IGNORE INTO downloaded_assets (
+                INSERT INTO downloaded_assets (
                     asset_key,
                     image_id,
                     sha256,
                     desktop_path
                 )
                 VALUES (?, ?, ?, ?)
+                ON CONFLICT(asset_key) DO UPDATE SET
+                    desktop_path = excluded.desktop_path
+                WHERE
+                    downloaded_assets.image_id = excluded.image_id
+                    AND downloaded_assets.sha256 = excluded.sha256
+                    AND (
+                        downloaded_assets.desktop_path IS NULL
+                        OR downloaded_assets.desktop_path = ''
+                    )
+                    AND excluded.desktop_path IS NOT NULL
+                    AND excluded.desktop_path != ''
             """, [
                 (
                     key,

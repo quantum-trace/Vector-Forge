@@ -358,6 +358,7 @@ def search_external_adaptively(
     verify_query=None,
     prefetched_pages=None,
     semantic_vector=None,
+    query_variants=None,
 ):
     """Retrieve additional verified external results when needed."""
 
@@ -415,6 +416,7 @@ def search_external_adaptively(
         max_rounds=2,
         max_candidates=36,
         prefetched_pages=prefetched_pages,
+        query_variants=query_variants,
     )
 
     score_key = (
@@ -841,6 +843,11 @@ def show_external_results(results):
         )
 
 
+    if success and success.get("desktop_path"):
+        st.success(
+            "Saved to Desktop: " + success["desktop_path"]
+        )
+
     if isinstance(results, dict) and "error" in results:
         st.warning(f"External image search failed: {results['error']}")
         return
@@ -869,12 +876,14 @@ def show_external_results(results):
     st.caption(
         "Download images directly to your device."
         if PUBLIC_DEMO else
-        "Add images to your local collection or download them "
-        "to your device independently."
+        "Download images to your Desktop and automatically "
+        "add them to your local collection."
     )
 
-    def import_on_download(item, image_bytes, result_key):
-        """Import into VectorForge without saving to Desktop."""
+    def import_on_download(
+        item, image_bytes, result_key, desktop_filename=None
+    ):
+        """Import locally and optionally export to Desktop."""
 
         if PUBLIC_DEMO:
             return
@@ -885,6 +894,18 @@ def show_external_results(results):
                 for key, value in item.items()
                 if not key.startswith("_")
             }
+
+            desktop_path = None
+
+            if desktop_filename is not None:
+                from external_sources.desktop_export import (
+                    save_image_to_desktop,
+                )
+
+                desktop_path = save_image_to_desktop(
+                    image_bytes,
+                    desktop_filename,
+                )
 
             result = import_external_image(
                 metadata,
@@ -906,6 +927,9 @@ def show_external_results(results):
                 record_download,
                 asset_keys,
             )
+
+            if desktop_path is not None:
+                result["desktop_path"] = str(desktop_path)
 
             history_error = None
 
@@ -1110,15 +1134,29 @@ def show_external_results(results):
                             use_container_width=True,
                         )
 
-                        st.download_button(
-                            label="⬇ Download Image",
-                            data=image_bytes,
-                            file_name=filename,
-                            mime=mime_type,
-                            key=f"external_manual_download_{button_id}",
-                            on_click="ignore",
-                            use_container_width=True,
-                        )
+                        if PUBLIC_DEMO:
+                            st.download_button(
+                                label="⬇ Download Image",
+                                data=image_bytes,
+                                file_name=filename,
+                                mime=mime_type,
+                                key=f"external_manual_download_{button_id}",
+                                on_click="ignore",
+                                use_container_width=True,
+                            )
+                        else:
+                            st.button(
+                                label="⬇ Download Image",
+                                key=f"external_manual_download_{button_id}",
+                                on_click=import_on_download,
+                                args=(
+                                    item,
+                                    image_bytes,
+                                    result_key,
+                                    filename,
+                                ),
+                                use_container_width=True,
+                            )
 
                     except Exception as exc:
                         st.error(f"Image download unavailable: {exc}")
@@ -2429,6 +2467,8 @@ with search_controls:
 
         if st.button("Clear reference image", key="clear_reference_image"):
             st.session_state["_active_reference_bytes"] = None
+            st.session_state["_automatic_image_caption"] = ""
+            st.session_state["captioned_image_hash"] = None
             clear_results_on_query_change()
 
         reference_bytes = st.session_state.get(
@@ -2447,10 +2487,12 @@ with search_controls:
                 if st.session_state.get("captioned_image_hash") != image_fingerprint:
                     st.session_state["captioned_image_hash"] = image_fingerprint
                     st.session_state["image_online_query"] = ""
+                    st.session_state["_automatic_image_caption"] = ""
                     try:
                         with st.spinner("Generating an image description..."):
                             generated_caption = generate_image_caption(uploaded_image)
                         st.session_state["image_online_query"] = generated_caption
+                        st.session_state["_automatic_image_caption"] = generated_caption
                         st.session_state["caption_generation_error"] = ""
                     except Exception as exc:
                         st.session_state["caption_generation_error"] = str(exc)
@@ -2462,13 +2504,23 @@ with search_controls:
                     )
 
                 online_query = st.text_input(
-                    "Generated caption (you can edit this)",
-                    placeholder="Describe the objects and scene in the image",
+                    "Image description (optional)",
+                    placeholder="Leave blank for automatic online discovery",
                     help=(
                         "VectorForge generates this caption automatically. "
                         "You can edit it to guide local verification and online discovery."
                     ),
                     key="image_online_query",
+                )
+
+                enhanced_recognition = st.checkbox(
+                    "Enhanced image recognition",
+                    value=False,
+                    key="enhanced_image_recognition",
+                    help=(
+                        "Use Florence-2 to refine image recognition. "
+                        "Uncached recognition may take several extra seconds."
+                    ),
                 )
 
                 if st.button("⌕ Find similar images", type="primary"):
@@ -2482,15 +2534,123 @@ with search_controls:
                 ) == image_fingerprint:
                     clear_results_on_query_change()
 
-                    prefetched_pages = start_external_prefetch(
-                        online_query
+                    automatic_caption = st.session_state.get(
+                        "_automatic_image_caption", ""
+                    ).strip()
+
+                    manual_description = bool(
+                        online_query.strip()
+                        and online_query.strip() != automatic_caption
+                    )
+
+                    alternate_caption = None
+
+                    discovery_query = (
+                        online_query.strip()
+                        or st.session_state.get(
+                            "_automatic_image_caption", ""
+                        ).strip()
+                    )
+
+                    if not discovery_query:
+                        try:
+                            discovery_query = generate_image_caption(
+                                uploaded_image
+                            ).strip()
+
+                            st.session_state[
+                                "_automatic_image_caption"
+                            ] = discovery_query
+
+                        except Exception as exc:
+                            print(
+                                "AUTO DISCOVERY CAPTION ERROR:",
+                                str(exc),
+                                flush=True,
+                            )
+
+                    if (
+                        enhanced_recognition
+                        and not manual_description
+                        and discovery_query
+                    ):
+                        try:
+                            from adaptive_image_caption import (
+                                generate_adaptive_caption,
+                            )
+                            from caption_reconciliation import (
+                                reconcile_captions,
+                            )
+
+                            with st.spinner(
+                                "Refining image recognition..."
+                            ):
+                                recognition = generate_adaptive_caption(
+                                    uploaded_image,
+                                    refine=True,
+                                )
+
+                                reconciliation = reconcile_captions(
+                                    embed_image(
+                                        uploaded_image,
+                                        model,
+                                        preprocess,
+                                    ),
+                                    recognition["primary_caption"],
+                                    recognition["refined_caption"],
+                                    lambda text: embed_text(
+                                        text,
+                                        model,
+                                        tokenizer,
+                                    ),
+                                )
+
+                                discovery_query = reconciliation["caption"]
+
+                                alternate_caption = reconciliation[
+                                    "alternate_caption"
+                                ]
+
+                                print(
+                                    "ADAPTIVE RECOGNITION:",
+                                    reconciliation,
+                                    flush=True,
+                                )
+
+                                if recognition["refinement_error"]:
+                                    print(
+                                        "REFINEMENT FALLBACK:",
+                                        recognition["refinement_error"],
+                                        flush=True,
+                                    )
+
+                        except Exception as exc:
+                            print(
+                                "ADAPTIVE RECOGNITION FALLBACK:",
+                                str(exc),
+                                flush=True,
+                            )
+
+                    print(
+                        "IMAGE DISCOVERY QUERY:",
+                        {
+                            "query": discovery_query,
+                            "manual_description": manual_description,
+                        },
+                        flush=True,
+                    )
+
+                    prefetched_pages = (
+                        start_external_prefetch(discovery_query)
+                        if discovery_query
+                        else None
                     )
 
                     local_error = None
                     local_groups = []
                     vector = None
                     db = None
-                    caption_query = online_query.strip()
+                    caption_query = discovery_query.strip()
                     semantic_vector = None
 
                     st.session_state.local_hybrid_report = None
@@ -2564,6 +2724,31 @@ with search_controls:
                                     DEFAULT_VISUAL_FLOOR,
                                 )
 
+                                id_to_key = {
+                                    int(value): key
+                                    for key, value in mapping.items()
+                                }
+
+                                print(
+                                    "===== RAW VISUAL MATCHES =====",
+                                    flush=True,
+                                )
+
+                                for item in results:
+                                    print({
+                                        "image_id": int(item[0]),
+                                        "image": id_to_key.get(
+                                            int(item[0])
+                                        ),
+                                        "distance": round(
+                                            float(item[1]), 6
+                                        ),
+                                        "similarity": round(
+                                            1.0 - float(item[1]), 6
+                                        ),
+                                    }, flush=True)
+
+
                                 results = [
                                     item for item in results
                                     if 0.0 <= float(item[1])
@@ -2579,7 +2764,7 @@ with search_controls:
 
                                 st.info(
                                     "Using visual similarity only. "
-                                    "Add a description for semantic verification."
+                                    "Online discovery uses an automatic image caption when available."
                                 )
 
                     except Exception as exc:
@@ -2619,26 +2804,103 @@ with search_controls:
                     # Fill remaining slots with verified external results.
                     if (
                         remaining_slots > 0
-                        and online_query.strip()
+                        and discovery_query
                         and vector is not None
                     ):
                         try:
                             with st.spinner(
                                 "Searching Wikimedia and Openverse for related images..."
                             ):
+                                from image_discovery_query import (
+                                    build_discovery_queries,
+                                )
+
+                                discovery_variants = None
+
+                                if not manual_description:
+                                    candidates = [discovery_query]
+
+                                    try:
+                                        from image_subject_extractor import (
+                                            extract_subject_queries,
+                                        )
+
+                                        subject_queries = (
+                                            extract_subject_queries(
+                                                discovery_query
+                                            )
+                                        )
+
+                                        candidates.extend(subject_queries)
+
+                                        print(
+                                            "IMAGE SUBJECT QUERIES:",
+                                            subject_queries,
+                                            flush=True,
+                                        )
+
+                                    except Exception as exc:
+                                        print(
+                                            "SUBJECT EXTRACTION FALLBACK:",
+                                            str(exc),
+                                            flush=True,
+                                        )
+
+                                    if alternate_caption:
+                                        candidates.append(alternate_caption)
+
+                                    candidates.extend(
+                                        build_discovery_queries(
+                                            discovery_query
+                                        )
+                                    )
+
+                                    if alternate_caption:
+                                        candidates.extend(
+                                            build_discovery_queries(
+                                                alternate_caption
+                                            )
+                                        )
+
+                                    from caption_reconciliation import (
+                                        normalize_caption,
+                                    )
+
+                                    discovery_variants = []
+                                    seen_queries = set()
+
+                                    for candidate in candidates:
+                                        key = normalize_caption(candidate)
+
+                                        if not key or key in seen_queries:
+                                            continue
+
+                                        seen_queries.add(key)
+                                        discovery_variants.append(candidate)
+
+                                        if len(discovery_variants) >= 4:
+                                            break
+
+                                print(
+                                    "IMAGE DISCOVERY VARIANTS:",
+                                    discovery_variants,
+                                    flush=True,
+                                )
+
                                 external_report = search_external_adaptively(
-                                    online_query.strip(),
+                                    discovery_query,
                                     vector,
                                     model,
                                     preprocess,
                                     limit=remaining_slots,
-                                    verify_query=online_query.strip(),
+                                    verify_query=discovery_query,
                                     prefetched_pages=prefetched_pages,
+                                    query_variants=discovery_variants,
                                     semantic_vector=(
                                         semantic_vector
                                         if semantic_vector is not None
                                         else embed_text(
-                                            online_query.strip(),
+                                            discovery_query,
                                             model,
                                             tokenizer,
                                         )
@@ -2654,7 +2916,7 @@ with search_controls:
                                 st.session_state.external_provider_errors = (
                                     external_report.get("provider_errors", {})
                                 )
-                                st.session_state.external_query = online_query.strip()
+                                st.session_state.external_query = discovery_query
 
                                 for provider, error in external_report[
                                     "provider_errors"
@@ -2669,8 +2931,13 @@ with search_controls:
                             st.warning(f"External image search failed: {exc}")
                     elif remaining_slots == 0:
                         pass
-                    elif not online_query.strip():
-                        st.info("Add a short description above to enable online discovery.")
+                    elif not discovery_query:
+                        st.session_state.external_search_status = "failed"
+                        st.info(
+                            "Automatic online discovery is temporarily "
+                            "unavailable. Local visual results remain "
+                            "available. You may retry or add a description."
+                        )
                     else:
                         st.warning(
                             "External results could not be ranked because "
@@ -2805,12 +3072,11 @@ with results_placeholder.container():
         elif local_status == "partial":
             st.warning("Some local images could not be evaluated.")
 
-        if external_status == "failed":
-            st.warning("Online image search is currently unavailable.")
-        elif external_status == "partial":
-            st.warning(
-                "Some online sources were unavailable. "
-                "Showing available verified results."
+        if external_status in ("failed", "partial"):
+            print(
+                "EXTERNAL PROVIDER STATUS:",
+                external_status,
+                flush=True,
             )
 
         if not local_results and not external_results:

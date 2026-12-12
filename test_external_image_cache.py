@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
             SET created_at = ?
             WHERE cache_key = ?
         """, (
-            time.time() - 601,
+            time.time() - cache.TTL_SECONDS - 1,
             key,
         ))
 

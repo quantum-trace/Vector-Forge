@@ -11,7 +11,7 @@ CACHE_PATH = (
     / "external_image_cache.sqlite3"
 )
 
-TTL_SECONDS = 600
+TTL_SECONDS = 86400
 MAX_CACHE_BYTES = 1024 * 1024 * 1024
 MAX_ENTRY_BYTES = 25 * 1024 * 1024
 

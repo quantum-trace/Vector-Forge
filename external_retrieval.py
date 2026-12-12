@@ -474,10 +474,12 @@ def rank_external_candidates(
             print(
                 "EXTERNAL CANDIDATE | "
                 f"Title={item.get('title', 'Unknown')} | "
-                f"CLIP={item['_clip_similarity']:.6f} | "
+                f"VisualCLIP={item['_clip_similarity']:.6f} | "
+                f"SemanticCLIP={item['_semantic_similarity']:.6f} | "
                 f"BLIP={score:.6f} | "
                 f"Hybrid={fusion['hybrid_score']:.6f} | "
-                f"Accepted={fusion['accepted']}",
+                f"Accepted={fusion['accepted']} | "
+                f"Reason={fusion['rejection_reason']}",
                 flush=True,
             )
 
