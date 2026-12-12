@@ -1665,24 +1665,13 @@ def embed_image(image, model, preprocess):
     return vector.squeeze(0).numpy()
 
 
-@st.cache_resource
-def load_caption_model():
-    """Load BLIP lazily and share it across Streamlit sessions."""
-    from transformers import BlipForConditionalGeneration, BlipProcessor
-    model_id = "Salesforce/blip-image-captioning-base"
-    processor = BlipProcessor.from_pretrained(model_id)
-    caption_model = BlipForConditionalGeneration.from_pretrained(model_id)
-    caption_model.eval()
-    return processor, caption_model
-
-
 def generate_image_caption(image):
-    """Generate a concise editable caption for online image discovery."""
-    processor, caption_model = load_caption_model()
-    inputs = processor(images=image.convert("RGB"), return_tensors="pt")
-    with torch.no_grad():
-        output = caption_model.generate(**inputs, max_new_tokens=40, num_beams=3)
-    return processor.decode(output[0], skip_special_tokens=True).strip()
+    """Reuse the shared BLIP model and persistent caption cache."""
+    from visual_caption_cache import get_visual_caption_cache
+
+    result = get_visual_caption_cache().get_caption(image)
+
+    return result["caption"]
 
 
 def get_image_path(key):
