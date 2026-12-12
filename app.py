@@ -357,6 +357,7 @@ def search_external_adaptively(
     limit,
     verify_query=None,
     prefetched_pages=None,
+    semantic_vector=None,
 ):
     """Retrieve additional verified external results when needed."""
 
@@ -380,6 +381,7 @@ def search_external_adaptively(
             limit=min(len(candidates), remaining + 2),
             max_candidates=len(candidates),
             query=verify_query,
+            semantic_vector=semantic_vector,
         )
 
         unique_results = []
@@ -446,6 +448,7 @@ def rerank_external_report(
     limit,
     max_candidates=40,
     query=None,
+    semantic_vector=None,
 ):
     """Rank and verify external images using their visual content."""
 
@@ -540,6 +543,7 @@ def rerank_external_report(
         query=query,
         relevance_threshold=0.35,
         verification_batch_size=2,
+        semantic_vector=semantic_vector,
     )
 
     if duplicate_checker is not None:
@@ -2001,6 +2005,9 @@ if "external_query" not in st.session_state:
 
 def clear_results_on_query_change():
     """Clear old results as soon as the text query changes."""
+    st.session_state.local_search_status = "not_started"
+    st.session_state.external_search_status = "not_started"
+    st.session_state.external_provider_errors = {}
     st.session_state.search_results = None
     st.session_state.search_label = ""
     st.session_state.external_results = None
@@ -2306,6 +2313,16 @@ with search_controls:
                                 f"Local hybrid search failed: {exc}"
                             )
 
+                        report = st.session_state.get("local_hybrid_report") or {}
+                        st.session_state.local_search_status = (
+                            "failed" if local_error is not None
+                            else "partial" if (
+                                report.get("visual_errors", 0)
+                                or report.get("skipped_images")
+                            )
+                            else "completed"
+                        )
+                        st.session_state.external_search_status = "skipped"
                         st.session_state.local_groups = local_groups
 
                         st.session_state.search_results = [
@@ -2343,6 +2360,12 @@ with search_controls:
                                     st.session_state.external_results = (
                                         external_report["results"]
                                     )
+                                    st.session_state.external_search_status = (
+                                        external_report.get("search_status", "partial")
+                                    )
+                                    st.session_state.external_provider_errors = (
+                                        external_report.get("provider_errors", {})
+                                    )
                                     st.session_state.external_query = query.strip()
 
                                     for provider, error in external_report[
@@ -2354,6 +2377,7 @@ with search_controls:
                                         )
 
                             except Exception as exc:
+                                st.session_state.external_search_status = "failed"
                                 st.warning(f"External image search failed: {exc}")
 
                         if local_error is not None:
@@ -2373,10 +2397,61 @@ with search_controls:
             type=["jpg", "jpeg", "png", "webp"],
             key="image_reference_upload",
         )
-        if uploaded_file is not None:
+        from clipboard_input import clipboard_image
+        import io
+
+        st.caption("Or paste a copied image or screenshot below.")
+
+        pasted = None
+
+        try:
+            pasted = clipboard_image(
+                key="vectorforge_clipboard_reference"
+            )
+        except Exception as exc:
+            st.warning(f"Could not read clipboard image: {exc}")
+
+        file_bytes = (
+            uploaded_file.getvalue()
+            if uploaded_file is not None
+            else None
+        )
+
+        file_hash = (
+            hashlib.sha256(file_bytes).hexdigest()
+            if file_bytes is not None
+            else None
+        )
+
+        previous_hash = st.session_state.get(
+            "_clipboard_last_upload_hash"
+        )
+
+        if file_hash != previous_hash:
+            st.session_state["_clipboard_last_upload_hash"] = file_hash
+            st.session_state["_active_reference_bytes"] = file_bytes
+
+        if pasted is not None:
+            paste_id = pasted.get("timestamp")
+
+            if paste_id != st.session_state.get("_last_clipboard_paste"):
+                st.session_state["_last_clipboard_paste"] = paste_id
+                st.session_state["_active_reference_bytes"] = pasted["bytes"]
+
+        if st.button("Clear reference image", key="clear_reference_image"):
+            st.session_state["_active_reference_bytes"] = None
+            clear_results_on_query_change()
+
+        reference_bytes = st.session_state.get(
+            "_active_reference_bytes"
+        )
+
+        if reference_bytes is not None:
             try:
-                uploaded_bytes = uploaded_file.getvalue()
-                uploaded_image = Image.open(uploaded_file).convert("RGB")
+                uploaded_bytes = reference_bytes
+                uploaded_image = Image.open(
+                    io.BytesIO(uploaded_bytes)
+                ).convert("RGB")
                 image_fingerprint = hashlib.sha256(uploaded_bytes).hexdigest()
                 st.image(uploaded_image, caption="Your reference image", width=280)
 
@@ -2402,7 +2477,7 @@ with search_controls:
                     placeholder="Describe the objects and scene in the image",
                     help=(
                         "VectorForge generates this caption automatically. "
-                        "You can edit it; the edited text is used for Wikimedia search."
+                        "You can edit it to guide local verification and online discovery."
                     ),
                     key="image_online_query",
                 )
@@ -2423,27 +2498,114 @@ with search_controls:
                     )
 
                     local_error = None
-                    results = []
+                    local_groups = []
                     vector = None
                     db = None
+                    caption_query = online_query.strip()
+                    semantic_vector = None
+
+                    st.session_state.local_hybrid_report = None
+
                     try:
-                        with st.spinner("Comparing visual embeddings..."):
-                            vector = embed_image(uploaded_image, model, preprocess)
+                        with st.spinner(
+                            "Searching and verifying similar images..."
+                        ):
+                            vector = embed_image(
+                                uploaded_image, model, preprocess
+                            )
+
                             db = get_collection()
-                            results = db.search(
-                                vector,
-                                k=min(len(mapping), result_count * 2),
-                            ) if mapping else []
+
+                            if caption_query:
+                                semantic_vector = embed_text(
+                                    caption_query,
+                                    model,
+                                    tokenizer,
+                                )
+
+                                hybrid_report = (
+                                    get_local_hybrid_engine().search(
+                                        query=caption_query,
+                                        vector=vector,
+                                        db=db,
+                                        mapping=mapping,
+                                        target=result_count,
+                                        max_candidates=40,
+                                        batch_size=2,
+                                        threshold=0.35,
+                                        clip_model=model,
+                                        clip_tokenizer=tokenizer,
+                                        semantic_vector=semantic_vector,
+                                        visual_weight=0.60,
+                                    )
+                                )
+
+                                local_groups = hybrid_report["groups"]
+
+                                st.session_state.local_hybrid_report = (
+                                    hybrid_report
+                                )
+
+                                print(
+                                    "IMAGE HYBRID SEARCH:",
+                                    {
+                                        key: hybrid_report.get(key)
+                                        for key in (
+                                            "retrieved_candidates",
+                                            "verified_candidates",
+                                            "visual_checked",
+                                            "visual_rejected",
+                                            "returned_results",
+                                            "total_seconds",
+                                        )
+                                    },
+                                    flush=True,
+                                )
+
+                            else:
+                                results = db.search(
+                                    vector,
+                                    k=min(
+                                        len(mapping),
+                                        result_count * 2,
+                                    ),
+                                ) if mapping else []
+
+                                from local_hybrid_search import (
+                                    DEFAULT_VISUAL_FLOOR,
+                                )
+
+                                results = [
+                                    item for item in results
+                                    if 0.0 <= float(item[1])
+                                    <= 1.0 - DEFAULT_VISUAL_FLOOR
+                                ]
+
+                                local_groups = prepare_grouped_results(
+                                    results,
+                                    mapping,
+                                    db,
+                                    limit=result_count,
+                                )
+
+                                st.info(
+                                    "Using visual similarity only. "
+                                    "Add a description for semantic verification."
+                                )
+
                     except Exception as exc:
                         local_error = exc
 
-                    local_groups = prepare_grouped_results(
-                        results,
-                        mapping,
-                        db,
-                        limit=result_count,
+                    report = st.session_state.get("local_hybrid_report") or {}
+                    st.session_state.local_search_status = (
+                        "failed" if local_error is not None
+                        else "partial" if (
+                            report.get("visual_errors", 0)
+                            or report.get("skipped_images")
+                        )
+                        else "completed"
                     )
-
+                    st.session_state.external_search_status = "skipped"
                     st.session_state.local_groups = local_groups
 
                     st.session_state.search_results = [
@@ -2457,11 +2619,15 @@ with search_controls:
                     remaining_slots = max(
                         0, result_count - len(local_groups)
                     )
-                    st.session_state.search_label = "Visually similar images in your library"
+                    st.session_state.search_label = (
+                        "Verified visual and semantic matches"
+                        if caption_query
+                        else "Visually similar images in your library"
+                    )
 
 
-                    # Prioritize local groups.
-                    # Image relevance calibration remains pending.
+                    # Prioritize verified local groups.
+                    # Fill remaining slots with verified external results.
                     if (
                         remaining_slots > 0
                         and online_query.strip()
@@ -2477,11 +2643,27 @@ with search_controls:
                                     model,
                                     preprocess,
                                     limit=remaining_slots,
+                                    verify_query=online_query.strip(),
                                     prefetched_pages=prefetched_pages,
+                                    semantic_vector=(
+                                        semantic_vector
+                                        if semantic_vector is not None
+                                        else embed_text(
+                                            online_query.strip(),
+                                            model,
+                                            tokenizer,
+                                        )
+                                    ),
                                 )
 
                                 st.session_state.external_results = (
                                     external_report["results"]
+                                )
+                                st.session_state.external_search_status = (
+                                    external_report.get("search_status", "partial")
+                                )
+                                st.session_state.external_provider_errors = (
+                                    external_report.get("provider_errors", {})
                                 )
                                 st.session_state.external_query = online_query.strip()
 
@@ -2494,6 +2676,7 @@ with search_controls:
                                     )
 
                         except Exception as exc:
+                            st.session_state.external_search_status = "failed"
                             st.warning(f"External image search failed: {exc}")
                     elif remaining_slots == 0:
                         pass
@@ -2551,31 +2734,6 @@ with results_placeholder.container():
                 f"Searching exactly as requested: {effective}"
             )
 
-            from strict_relationship_eligibility import (
-                requires_relationship_verification,
-            )
-
-            from scene_query_profile import profile_query
-
-            report = st.session_state.get(
-                "local_hybrid_report"
-            )
-
-            if (
-                report is not None
-                and requires_relationship_verification(
-                    profile_query(effective)
-                )
-                and not st.session_state.get("local_groups")
-                and not st.session_state.get("external_results")
-            ):
-
-                st.info(
-                    "No verified matching images found. "
-                    "The requested relationship could not "
-                    "be established with the available evidence."
-                )
-
         elif analysis["method"] == "fallback":
 
             st.caption(
@@ -2631,21 +2789,74 @@ with results_placeholder.container():
                 "your original query to view images."
             )
 
-    if st.session_state.search_results is not None:
+    local_results = st.session_state.get("search_results")
+    external_results = st.session_state.get("external_results")
+
+    local_status = st.session_state.get(
+        "local_search_status", "not_started"
+    )
+    external_status = st.session_state.get(
+        "external_search_status", "not_started"
+    )
+
+    search_completed = (
+        local_results is not None
+        or external_results is not None
+    )
+
+    if search_completed:
+
+        incomplete = (
+            local_status in ("failed", "partial")
+            or external_status in ("failed", "partial")
+        )
+
+        if local_status == "failed":
+            st.warning("Local image search could not complete.")
+        elif local_status == "partial":
+            st.warning("Some local images could not be evaluated.")
+
+        if external_status == "failed":
+            st.warning("Online image search is currently unavailable.")
+        elif external_status == "partial":
+            st.warning(
+                "Some online sources were unavailable. "
+                "Showing available verified results."
+            )
+
+        if not local_results and not external_results:
+
+            if incomplete:
+                st.info(
+                    "No verified matches are available from this "
+                    "incomplete search. Please retry."
+                )
+
+            elif external_status == "completed":
+                st.info(
+                    "No relevant images found among the evaluated "
+                    "local and online candidates. Try a different "
+                    "query or refine your description."
+                )
+
+            elif local_status == "completed":
+                st.info(
+                    "No relevant local images found. "
+                    "Online search was not performed. "
+                    "Try another query or reference image."
+                )
+
+    if local_results:
         st.markdown(
             f"#### {st.session_state.search_label}"
         )
-        show_results(
-            st.session_state.search_results,
-            mapping,
-        )
+        show_results(local_results, mapping)
 
-
-    if st.session_state.external_results is not None:
+    if external_results:
         st.caption(
             f"External search query: {st.session_state.external_query}"
         )
-        show_external_results(st.session_state.external_results)
+        show_external_results(external_results)
 
 # Footer
 # --------------------------------------------------

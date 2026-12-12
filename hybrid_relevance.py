@@ -14,6 +14,9 @@ WEIGHTS = {
 
 DEFAULT_BLIP_THRESHOLD = 0.35
 
+# Conservative text-to-image relevance floor.
+DEFAULT_CLIP_FLOOR = 0.25
+
 # Experimental CLIP normalization anchors.
 CLIP_LOWER = 0.15
 CLIP_UPPER = 0.40
@@ -122,5 +125,16 @@ def fuse_relevance(
         "scene_boost": hybrid_score - semantic_score,
         "effective_weights": effective_weights,
         "blip_threshold": blip_threshold,
-        "accepted": blip_score >= blip_threshold,
+        "clip_floor": DEFAULT_CLIP_FLOOR,
+        "accepted": (
+            blip_score >= blip_threshold
+            and clip_similarity >= DEFAULT_CLIP_FLOOR
+        ),
+        "rejection_reason": (
+            "low_clip_similarity"
+            if clip_similarity < DEFAULT_CLIP_FLOOR
+            else "low_blip_relevance"
+            if blip_score < blip_threshold
+            else None
+        ),
     }

@@ -18,6 +18,9 @@ DEFAULT_CANDIDATE_BUDGET = 40
 DEFAULT_BATCH_SIZE = 2
 DEFAULT_BLIP_THRESHOLD = 0.35
 
+# Experimental image-to-image similarity floor.
+DEFAULT_VISUAL_FLOOR = 0.50
+
 
 class LocalHybridSearch:
 
@@ -40,6 +43,8 @@ class LocalHybridSearch:
         threshold=DEFAULT_BLIP_THRESHOLD,
         clip_model=None,
         clip_tokenizer=None,
+        semantic_vector=None,
+        visual_weight=0.60,
     ):
 
         started = time.perf_counter()
@@ -77,12 +82,91 @@ class LocalHybridSearch:
             for key, image_id in mapping.items()
         }
 
+        visual_scores = {}
+        semantic_scores = {}
+        visual_rejected = 0
+
         retrieval_started = time.perf_counter()
 
         raw_results = db.search(
             vector,
             k=min(len(mapping), max_candidates),
         ) if mapping else []
+
+        if semantic_vector is not None and mapping:
+            import numpy as np
+
+            if not 0 <= visual_weight <= 1:
+                raise ValueError("Invalid visual weight")
+
+            semantic_results = db.search(
+                semantic_vector,
+                k=min(len(mapping), max_candidates),
+            )
+
+            candidate_ids = {
+                int(item[0])
+                for item in list(raw_results) + list(semantic_results)
+            }
+
+            def normalize(value):
+                value = np.asarray(
+                    value, dtype=np.float32
+                ).reshape(-1)
+
+                norm = np.linalg.norm(value)
+
+                if not np.isfinite(norm) or norm <= 0:
+                    raise ValueError("Invalid embedding")
+
+                return value / norm
+
+            visual_query = normalize(vector)
+            semantic_query = normalize(semantic_vector)
+
+            combined_results = []
+
+            for image_id in candidate_ids:
+                stored = db.get(image_id)
+
+                if stored is None:
+                    continue
+
+                stored = normalize(stored)
+
+                visual_distance = float(np.clip(
+                    1.0 - np.dot(visual_query, stored),
+                    0.0, 2.0
+                ))
+
+                semantic_distance = float(np.clip(
+                    1.0 - np.dot(semantic_query, stored),
+                    0.0, 2.0
+                ))
+
+                visual_similarity = 1.0 - visual_distance
+                semantic_similarity = 1.0 - semantic_distance
+
+                if visual_similarity < DEFAULT_VISUAL_FLOOR:
+                    visual_rejected += 1
+                    continue
+
+                visual_scores[image_id] = visual_similarity
+                semantic_scores[image_id] = semantic_similarity
+
+                combined_distance = (
+                    visual_weight * visual_distance
+                    + (1.0 - visual_weight) * semantic_distance
+                )
+
+                combined_results.append(
+                    (image_id, combined_distance)
+                )
+
+            raw_results = sorted(
+                combined_results,
+                key=lambda item: (item[1], item[0]),
+            )[:max_candidates]
 
         retrieval_seconds = (
             time.perf_counter() - retrieval_started
@@ -137,6 +221,10 @@ class LocalHybridSearch:
                 "image_id": image_id,
                 "image_key": key,
                 "distance": min(distance, 2.0),
+                "clip_similarity": semantic_scores.get(
+                    image_id, 1.0 - distance
+                ),
+                "visual_similarity": visual_scores.get(image_id),
                 "image": image,
             })
 
@@ -229,6 +317,13 @@ class LocalHybridSearch:
         report["visual_verification_enabled"] = bool(
             visual_verifier is not None
             and visual_verifier.prompts["enabled"]
+        )
+
+        report["visual_similarity_rejected"] = visual_rejected
+        report["visual_similarity_floor"] = (
+            DEFAULT_VISUAL_FLOOR
+            if semantic_vector is not None
+            else None
         )
 
         report["query"] = query
