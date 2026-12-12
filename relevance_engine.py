@@ -12,6 +12,13 @@ MODEL_ID = "Salesforce/blip-itm-base-coco"
 DEFAULT_BLIP_THRESHOLD = 0.35
 
 
+from threading import RLock
+
+_SHARED_MODEL = None
+_SHARED_PROCESSOR = None
+_MODEL_LOCK = RLock()
+
+
 class RelevanceEngine:
 
     def __init__(
@@ -33,33 +40,54 @@ class RelevanceEngine:
 
     def load(self):
 
+        global _SHARED_MODEL, _SHARED_PROCESSOR
+
         if self.model is not None:
             return
 
         import torch
 
-        from transformers import (
-            BlipProcessor,
-            BlipForImageTextRetrieval,
-        )
+        with _MODEL_LOCK:
 
-        processor = BlipProcessor.from_pretrained(
-            MODEL_ID,
-            use_fast=False,
-            local_files_only=self.local_files_only,
-        )
+            if _SHARED_MODEL is None:
 
-        model = BlipForImageTextRetrieval.from_pretrained(
-            MODEL_ID,
-            local_files_only=self.local_files_only,
-        )
+                from transformers import (
+                    BlipProcessor,
+                    BlipForImageTextRetrieval,
+                )
 
-        model.to("cpu")
-        model.eval()
+                processor = BlipProcessor.from_pretrained(
+                    MODEL_ID,
+                    use_fast=False,
+                    local_files_only=self.local_files_only,
+                )
 
-        self.processor = processor
-        self.model = model
-        self.torch = torch
+                model = BlipForImageTextRetrieval.from_pretrained(
+                    MODEL_ID,
+                    local_files_only=self.local_files_only,
+                )
+
+                model.to("cpu")
+                model.eval()
+
+                _SHARED_PROCESSOR = processor
+                _SHARED_MODEL = model
+
+                print(
+                    "BLIP ITM: Shared model loaded",
+                    flush=True,
+                )
+
+            else:
+
+                print(
+                    "BLIP ITM: Reusing shared model",
+                    flush=True,
+                )
+
+            self.processor = _SHARED_PROCESSOR
+            self.model = _SHARED_MODEL
+            self.torch = torch
 
     def score(self, image, query):
 

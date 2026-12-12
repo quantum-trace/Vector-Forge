@@ -71,6 +71,18 @@ class VisualCaptionCache:
 
     def _load_model(self):
 
+        import os
+
+        offline = any(
+            os.environ.get(key, "0").strip().lower()
+            in {"1", "true", "yes", "on"}
+            for key in (
+                "HF_HUB_OFFLINE",
+                "TRANSFORMERS_OFFLINE",
+            )
+        )
+
+
         if self.model is not None:
             return
 
@@ -81,7 +93,7 @@ class VisualCaptionCache:
 
         self.processor = BlipProcessor.from_pretrained(
             MODEL_NAME,
-            local_files_only=True,
+            local_files_only=offline,
             use_fast=False,
         )
 
@@ -89,12 +101,46 @@ class VisualCaptionCache:
             BlipForConditionalGeneration
             .from_pretrained(
                 MODEL_NAME,
-                local_files_only=True,
+                local_files_only=offline,
             )
             .eval()
         )
 
     def get_caption(self, image):
+
+        import os
+
+        if os.environ.get("VF_LOW_MEMORY", "0") != "1":
+            return self._get_caption_impl(image)
+
+        with self.lock:
+
+            try:
+                return self._get_caption_impl(image)
+
+            finally:
+
+                if self.model is not None or self.processor is not None:
+
+                    self.model = None
+                    self.processor = None
+
+                    import gc
+                    gc.collect()
+
+                    try:
+                        import ctypes
+                        ctypes.CDLL("libc.so.6").malloc_trim(0)
+                    except (OSError, AttributeError):
+                        pass
+
+                    print(
+                        "LOW MEMORY: Caption model released",
+                        flush=True,
+                    )
+
+    def _get_caption_impl(self, image):
+
 
         started = perf_counter()
 

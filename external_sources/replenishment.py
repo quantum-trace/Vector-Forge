@@ -36,6 +36,7 @@ def replenish_external_results(
     max_rounds=3,
     max_candidates=90,
     prefetched_pages=None,
+    query_variants=None,
 ):
     query = str(query or "").strip()
     target = max(0, int(target))
@@ -43,6 +44,14 @@ def replenish_external_results(
     max_rounds = max(0, int(max_rounds))
     max_candidates = max(0, int(max_candidates))
 
+    queries = list(dict.fromkeys(
+        q.strip()
+        for q in [query, *(query_variants or [])]
+        if isinstance(q, str) and q.strip()
+    ))[:4]
+
+    query_index = 0
+    query_rounds = 0
     accepted = []
     seen_urls = set()
     seen_assets = set()
@@ -64,7 +73,9 @@ def replenish_external_results(
 
     if query and target > 0:
 
-        for round_number in range(max_rounds):
+        for round_number in range(
+            max_rounds * max(1, len(queries))
+        ):
 
             if len(accepted) >= target:
                 break
@@ -72,10 +83,31 @@ def replenish_external_results(
             if processed >= max_candidates:
                 break
 
-            if not any(s["active"] for s in states):
-                break
+            if (
+                query_rounds >= max_rounds
+                or not any(s["active"] for s in states)
+            ):
+                query_index += 1
+
+                if query_index >= len(queries):
+                    break
+
+                query = queries[query_index]
+                query_rounds = 0
+
+                for state in states:
+                    state["page"] = 1
+                    state["continuation"] = None
+                    state["active"] = True
+
+                print(
+                    "EXTERNAL QUERY RECOVERY:",
+                    query,
+                    flush=True,
+                )
 
             rounds += 1
+            query_rounds += 1
             page_results = []
 
             def fetch_provider_page(state):
